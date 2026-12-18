@@ -127,29 +127,62 @@ impl List {
     fn iter(&self) -> ListIter {
         ListIter {
             head: self.head(),
+            cursor: ptr::null_mut(),
+            lazy: true,
+        }
+    }
+
+    /// `list_for_each_safe`: the successor is read before the loop body, so
+    /// the current item may be moved to another list while it is processed.
+    fn iter_safe(&self) -> ListIter {
+        ListIter {
+            head: self.head(),
             cursor: self.next.get(),
+            lazy: false,
         }
     }
 }
 
-/// Iterates a list, tolerating removal of the current item and visiting
-/// items appended to the tail during the iteration.
+/// Iterates a list, tolerating removal of the current item and (in lazy
+/// mode) visiting items appended to the tail during the iteration.
 struct ListIter {
     head: Raw,
+    /// Lazy mode: last returned item, or null before the first step. The
+    /// successor is read after the caller finished with the current item,
+    /// like QuickJS' `list_for_each` (`el = el->next`), so items appended to
+    /// the tail during the loop body are visited.
+    /// Safe mode: next item to return.
     cursor: Raw,
+    lazy: bool,
 }
 
 impl Iterator for ListIter {
     type Item = Raw;
 
     fn next(&mut self) -> Option<Raw> {
+        if !self.lazy {
+            let item = self.cursor;
+            if item == self.head {
+                return None;
+            }
+            self.cursor = unsafe { (*item).next.get() };
+            return Some(item);
+        }
         if self.cursor == self.head {
             return None;
         }
-        let item = self.cursor;
-        unsafe {
-            self.cursor = (*item).next.get();
+        let item = unsafe {
+            if self.cursor.is_null() {
+                (*self.head).next.get()
+            } else {
+                (*self.cursor).next.get()
+            }
+        };
+        if item == self.head {
+            self.cursor = self.head;
+            return None;
         }
+        self.cursor = item;
         Some(item)
     }
 }
@@ -679,7 +712,7 @@ unsafe fn run_cycle_collector(heap: *mut Heap) {
 
     // Pass 1: subtract every reference held by a heap object. Objects left
     // without references are the candidates; nothing external reaches them.
-    for item in (*heap).objects.iter() {
+    for item in (*heap).objects.iter_safe() {
         mark_children(item, &mut Tracer {
             visit: &mut |child| unsafe { decref_child(child) },
         });
@@ -978,6 +1011,12 @@ impl<T: Debug + ?Sized> fmt::Debug for GcRefMut<'_, T> {
     }
 }
 
+impl<T: Clone> Clone for GcRefCell<T> {
+    fn clone(&self) -> Self {
+        Self::new(self.borrow().clone())
+    }
+}
+
 impl<T: Default> Default for GcRefCell<T> {
     fn default() -> Self {
         Self::new(T::default())
@@ -1094,6 +1133,7 @@ mod tests {
         run_gc();
         assert_eq!(objects(), before + 2);
         drop(a);
+        run_gc();
         assert_eq!(objects(), before);
     }
 
@@ -1122,6 +1162,22 @@ mod tests {
         assert!(stats().collections > collections);
         assert_eq!(objects(), before + 1);
         drop(keeper);
+        assert_eq!(objects(), before);
+    }
+
+    #[test]
+    fn dropping_last_external_reference_leaves_cycles_for_the_collector() {
+        let before = objects();
+        let a = object(None);
+        let b = object(Some(a.clone()));
+        a.borrow_mut().prototype = Some(b.clone());
+        drop(b);
+        // `a` is still held by the Rust handle; the cycle's two internal
+        // references keep both alive until the handle goes away and a
+        // collection runs.
+        drop(a);
+        assert_eq!(objects(), before + 2);
+        run_gc();
         assert_eq!(objects(), before);
     }
 }

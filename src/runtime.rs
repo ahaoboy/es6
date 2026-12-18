@@ -435,7 +435,7 @@ impl Realm {
     ) -> ObjRef {
         let mut data = ObjectData::ordinary(Some(self.generator_proto.clone()));
         data.kind = ObjectKind::Generator(crate::object::GeneratorData {
-            function,
+            function: Rc::try_unwrap(function).unwrap_or_else(|shared| (*shared).clone()),
             this,
             arguments,
             state: crate::object::GeneratorState::SuspendedStart,

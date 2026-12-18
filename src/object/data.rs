@@ -163,6 +163,7 @@ impl TypedArrayData {
     }
 }
 
+#[derive(Clone)]
 pub struct JsFunction {
     pub name: Rc<str>,
     pub length: u32,
@@ -366,7 +367,10 @@ pub enum ObjectKind {
 /// Generator bookkeeping (ES2022 27.5.1): the function, the creation-time
 /// receiver and arguments, and the suspended activation.
 pub struct GeneratorData {
-    pub function: Rc<JsFunction>,
+    /// Owned copy: a generator and its function object must each hold their
+    /// own references, since the collector subtracts one reference per
+    /// heap object that reaches a child.
+    pub function: JsFunction,
     pub this: JsValue,
     pub arguments: Vec<JsValue>,
     pub state: GeneratorState,
@@ -479,7 +483,7 @@ unsafe impl crate::gc::Trace for TypedArrayData {
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for GeneratorData {
     crate::gc::custom_trace!(this, mark, tracer, {
-        mark(&*this.function, tracer);
+        mark(&this.function, tracer);
         mark(&this.this, tracer);
         for argument in &this.arguments {
             mark(argument, tracer);
