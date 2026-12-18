@@ -40,6 +40,11 @@ impl Env {
         self.len.get() as usize
     }
 
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Captured slots in scope order.
     #[inline(always)]
     pub fn slots(&self) -> &[JsValue] {

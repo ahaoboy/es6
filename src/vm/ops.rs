@@ -432,12 +432,10 @@ pub(crate) fn execute_op(
                 frame.local_index(index_depth, index_slot),
             ) && let (JsValue::Object(object), JsValue::Int(key)) =
                 (&frame.locals[object_index], &frame.locals[index])
-            {
-                if let Some(value) = object.borrow().get_index_value(*key) {
+                && let Some(value) = object.borrow().get_index_value(*key) {
                     frame.stack.push(value);
                     return Ok(Step::Continue);
                 }
-            }
             let object = frame.get_var(object_depth, object_slot);
             let index = frame.get_var(index_depth, index_slot);
             let value = get_element_value(realm, &object, index)?;
