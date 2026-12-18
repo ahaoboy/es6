@@ -865,7 +865,7 @@ impl Runtime {
     }
 
     /// Declare and evaluate an ES module, extracting its `default` export.
-    pub fn eval_module_default<T: crate::value::FromJs>(
+    pub fn eval_module_default<T: for<'js> crate::convert::FromJs<'js>>(
         &self,
         name: &str,
         source: &str,
@@ -1003,7 +1003,7 @@ impl Context {
     }
 
     /// Declare and evaluate an ES module, extracting its `default` export.
-    pub fn eval_module_default<T: crate::value::FromJs>(
+    pub fn eval_module_default<T: for<'js> crate::convert::FromJs<'js>>(
         &self,
         name: &str,
         source: &str,
@@ -1082,9 +1082,11 @@ impl Context {
         })
     }
 
-    pub fn eval_value<T: crate::value::FromJs>(&self, source: &str) -> Result<T> {
-        let value = self.eval(source)?;
-        T::from_js(value).ok_or_else(|| Error::message("Unexpected JavaScript value type"))
+    pub fn eval_value<T: for<'js> crate::convert::FromJs<'js>>(&self, source: &str) -> Result<T> {
+        let raw = self.eval(source)?;
+        let ctx = crate::api::Ctx::new(self);
+        let value = crate::api::Value { raw, ctx };
+        T::from_js(&ctx, value)
     }
 
     /// Run a full cycle collection, like `JS_RunGC` (quickjs.c:7483).

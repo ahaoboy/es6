@@ -6,10 +6,11 @@
 
 use std::marker::PhantomData;
 
+use crate::convert::{FromJs, IntoJs};
 use crate::module::{Module, ModuleRegistry};
 use crate::object::PropKey;
 use crate::runtime::{Context, Error, Result};
-use crate::value::{FromJs, IntoJs, JsValue};
+use crate::value::JsValue;
 
 /// A borrowed context, equivalent to `rquickjs::Ctx<'js>`.
 #[derive(Clone, Copy)]
@@ -26,14 +27,14 @@ impl<'js> Ctx<'js> {
         }
     }
 
-    pub fn eval<T: FromJs, S: AsRef<str>>(&self, source: S) -> Result<T> {
-        let value = self.context.eval(source.as_ref())?;
-        T::from_js(value).ok_or_else(|| Error::message("Unexpected JavaScript value type"))
+    pub fn eval<T: FromJs<'js>, S: AsRef<str>>(&self, source: S) -> Result<T> {
+        let raw = self.context.eval(source.as_ref())?;
+        T::from_js(self, Value { raw, ctx: *self })
     }
 
-    pub fn eval_file<T: FromJs, P: AsRef<std::path::Path>>(&self, path: P) -> Result<T> {
-        let value = self.context.eval_file(path)?;
-        T::from_js(value).ok_or_else(|| Error::message("Unexpected JavaScript value type"))
+    pub fn eval_file<T: FromJs<'js>, P: AsRef<std::path::Path>>(&self, path: P) -> Result<T> {
+        let raw = self.context.eval_file(path)?;
+        T::from_js(self, Value { raw, ctx: *self })
     }
 
     pub fn globals(&self) -> Object<'js> {
@@ -66,7 +67,7 @@ impl<'js> Ctx<'js> {
     }
 
     /// Declare and evaluate a module, extracting its `default` export.
-    pub fn eval_module_default<T: FromJs>(&self, name: &str, source: &str) -> Result<T> {
+    pub fn eval_module_default<T: FromJs<'js>>(&self, name: &str, source: &str) -> Result<T> {
         self.declare_module(name, source)?.eval_default()
     }
 
@@ -103,11 +104,8 @@ impl<'js> Ctx<'js> {
         }
     }
 
-    pub fn value<T: IntoJs>(&self, value: T) -> Value<'js> {
-        Value {
-            raw: value.into_js(),
-            ctx: *self,
-        }
+    pub fn value<T: IntoJs<'js>>(&self, value: T) -> Result<Value<'js>> {
+        value.into_js(self)
     }
 
     pub fn eval_value<S: AsRef<str>>(&self, source: S) -> Result<Value<'js>> {
@@ -118,11 +116,17 @@ impl<'js> Ctx<'js> {
     }
 
     pub fn undefined(&self) -> Value<'js> {
-        self.value(JsValue::Undefined)
+        Value {
+            raw: JsValue::Undefined,
+            ctx: *self,
+        }
     }
 
     pub fn null(&self) -> Value<'js> {
-        self.value(JsValue::Null)
+        Value {
+            raw: JsValue::Null,
+            ctx: *self,
+        }
     }
 
     pub fn to_string(&self, value: &Value<'js>) -> Result<String> {
@@ -222,6 +226,11 @@ impl<'js> Value<'js> {
         self.raw
     }
 
+    /// Convert this value into a Rust type through [`FromJs`].
+    pub fn get<T: FromJs<'js>>(&self) -> Result<T> {
+        T::from_js(&self.ctx, self.clone())
+    }
+
     /// Deserialize this value with serde into a Rust type.
     pub fn as_serde<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
         crate::serde_de::from_js_value(self.raw.clone())
@@ -258,11 +267,10 @@ impl<'js> Object<'js> {
     /// Read a property as a context-bound value, preserving the lifetime
     /// relationship of the rquickjs API.
     pub fn get_value(&self, key: &str) -> Result<Value<'js>> {
-        let raw: JsValue = self.get(key)?;
-        Ok(Value { raw, ctx: self.ctx })
+        self.get::<Value<'js>>(key)
     }
 
-    pub fn get<V: FromJs>(&self, key: &str) -> Result<V> {
+    pub fn get<V: FromJs<'js>>(&self, key: &str) -> Result<V> {
         let mut realm = self.ctx.context.realm.borrow_mut();
         let value = crate::vm::get_value_property(
             &mut realm,
@@ -274,7 +282,13 @@ impl<'js> Object<'js> {
             Error::from_value(value, message)
         })?;
         drop(realm);
-        V::from_js(value).ok_or_else(|| Error::message("Unexpected JavaScript value type"))
+        V::from_js(
+            &self.ctx,
+            Value {
+                raw: value,
+                ctx: self.ctx,
+            },
+        )
     }
 
     /// Read a property and deserialize it with serde into a Rust type.
@@ -283,13 +297,14 @@ impl<'js> Object<'js> {
         crate::serde_de::from_js_value(value)
     }
 
-    pub fn set<V: IntoJs>(&self, key: &str, value: V) -> Result<()> {
+    pub fn set<V: IntoJs<'js>>(&self, key: &str, value: V) -> Result<()> {
+        let value = value.into_js(&self.ctx)?;
         let mut realm = self.ctx.context.realm.borrow_mut();
         crate::vm::set_value_property(
             &mut realm,
             &JsValue::Object(self.raw.to_ref()),
             &PropKey::from(key),
-            value.into_js(),
+            value.into_raw(),
             true,
         )
         .map_err(|value| {
@@ -325,6 +340,11 @@ pub struct Array<'js> {
 }
 
 impl<'js> Array<'js> {
+    pub fn from_value(value: &Value<'js>) -> Option<Self> {
+        let object = value.as_object()?;
+        object.raw.is_array().then_some(Self { object })
+    }
+
     pub fn new(ctx: Ctx<'js>, items: impl IntoIterator<Item = JsValue>) -> Self {
         Self {
             object: Object {
@@ -342,12 +362,18 @@ impl<'js> Array<'js> {
         self.len() == 0
     }
 
-    pub fn get<V: FromJs>(&self, index: usize) -> Result<V> {
+    pub fn get<V: FromJs<'js>>(&self, index: usize) -> Result<V> {
         self.object.get(&index.to_string())
     }
 
-    pub fn set<V: IntoJs>(&self, index: usize, value: V) -> Result<()> {
+    pub fn set<V: IntoJs<'js>>(&self, index: usize, value: V) -> Result<()> {
         self.object.set(&index.to_string(), value)
+    }
+
+    pub fn push<V: IntoJs<'js>>(&self, value: V) -> Result<()> {
+        let value = value.into_js(&self.object.ctx)?;
+        self.object.raw.push(value.into_raw());
+        Ok(())
     }
 
     pub fn into_object(self) -> Object<'js> {
@@ -370,7 +396,7 @@ impl<'js> Function<'js> {
         value.as_function()
     }
 
-    pub fn call<R: FromJs>(&self, arguments: &[Value<'js>]) -> Result<R> {
+    pub fn call<R: FromJs<'js>>(&self, arguments: &[Value<'js>]) -> Result<R> {
         self.call_with_this(
             &Value {
                 raw: JsValue::Undefined,
@@ -382,7 +408,7 @@ impl<'js> Function<'js> {
 
     /// Call with an explicit receiver, like `js_call` with a `this` value
     /// (`JS_CallInternal`, quickjs.c:18051).
-    pub fn call_with_this<R: FromJs>(
+    pub fn call_with_this<R: FromJs<'js>>(
         &self,
         this: &Value<'js>,
         arguments: &[Value<'js>],
@@ -404,10 +430,16 @@ impl<'js> Function<'js> {
             Error::from_value(value, message)
         })?;
         drop(realm);
-        R::from_js(result).ok_or_else(|| Error::message("Unexpected JavaScript value type"))
+        R::from_js(
+            &self.object.ctx,
+            Value {
+                raw: result,
+                ctx: self.object.ctx,
+            },
+        )
     }
 
-    pub fn construct<R: FromJs>(&self, arguments: &[Value<'js>]) -> Result<R> {
+    pub fn construct<R: FromJs<'js>>(&self, arguments: &[Value<'js>]) -> Result<R> {
         let arguments: Vec<JsValue> = arguments.iter().map(|value| value.raw.clone()).collect();
         let mut realm = self.object.ctx.context.realm.borrow_mut();
         let result = crate::vm::construct_value(
@@ -424,7 +456,13 @@ impl<'js> Function<'js> {
             Error::from_value(value, message)
         })?;
         drop(realm);
-        R::from_js(result).ok_or_else(|| Error::message("Unexpected JavaScript value type"))
+        R::from_js(
+            &self.object.ctx,
+            Value {
+                raw: result,
+                ctx: self.object.ctx,
+            },
+        )
     }
 
     pub fn into_object(self) -> Object<'js> {

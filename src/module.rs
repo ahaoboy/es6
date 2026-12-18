@@ -20,9 +20,10 @@ use std::rc::Rc;
 use crate::api::{Ctx, Object};
 use crate::bytecode::FunctionDef;
 use crate::compiler;
+use crate::convert::FromJs;
 use crate::parser;
 use crate::runtime::{Context, Error, Realm, Result};
-use crate::value::{Env, FromJs, JsResult, JsValue};
+use crate::value::{Env, JsResult, JsValue};
 
 /// A parsed, compiled module body, shared by the module handle and the
 /// dependency store.
@@ -186,15 +187,14 @@ impl<'js> Module<'js> {
 
     /// Evaluate the module and convert its `default` export through
     /// [`FromJs`], returning the value directly to Rust.
-    pub fn eval_default<T: FromJs>(&self) -> Result<T> {
+    pub fn eval_default<T: FromJs<'js>>(&self) -> Result<T> {
         self.eval()?.get("default")
     }
 
     /// Evaluate the module and convert its namespace through [`FromJs`].
-    pub fn eval_value<T: FromJs>(&self) -> Result<T> {
+    pub fn eval_value<T: FromJs<'js>>(&self) -> Result<T> {
         let exports = self.eval()?;
-        let value = JsValue::Object(exports.into_raw().into_ref());
-        T::from_js(value).ok_or_else(|| Error::message("Unexpected JavaScript value type"))
+        T::from_js(&self.ctx, exports.into_value())
     }
 }
 
@@ -257,7 +257,7 @@ impl ModuleRegistry {
     }
 
     /// Compile and evaluate a module source and extract its `default` export.
-    pub fn eval_default<T: FromJs>(&self, name: &str, source: &str) -> Result<T> {
+    pub fn eval_default<'a, T: FromJs<'a>>(&'a self, name: &str, source: &str) -> Result<T> {
         self.eval(name, source)?.get("default")
     }
 
@@ -285,7 +285,7 @@ impl ModuleRegistry {
     }
 
     /// Evaluate a previously defined module and extract its `default` export.
-    pub fn default_export<T: FromJs>(&self, name: &str) -> Result<T> {
+    pub fn default_export<'a, T: FromJs<'a>>(&'a self, name: &str) -> Result<T> {
         self.exports(name)?.get("default")
     }
 }

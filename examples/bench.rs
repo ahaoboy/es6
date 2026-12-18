@@ -7,7 +7,7 @@
 //! cargo run --release --example bench
 //! ```
 
-use es6::{IntoJs, JsValue, Result};
+use es6::{JsValue, Result};
 
 /// Input and repeat count for the benchmark; change these to test other runs.
 const FIB_N: u64 = 30;
@@ -105,11 +105,14 @@ fn bench() -> Result<()> {
         let n = if n <= 0.0 { 0 } else { n as u64 };
         Ok(JsValue::number(fib_rust(n) as f64))
     });
-    let host = ctx.object();
-    host.set("default", rust_fib.into_js());
-    modules.register("fib_rs", JsValue::Object(host.into_ref()));
 
     ctx.with(|ctx| -> Result<()> {
+        // Expose the native Rust implementation as a host module with a
+        // default export; `IntoJs` converts the function in this context.
+        let host = ctx.object();
+        host.set("default", rust_fib)?;
+        modules.register("fib_rs", host.into_value().into_raw());
+
         // Inject benchmark parameters via globalThis instead of modifying the
         // module source string.
         let globals = ctx.globals();

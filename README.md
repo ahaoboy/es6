@@ -94,8 +94,18 @@ cargo run --example pkg   # fs/path/os: print ~/package.json name/version or nul
 cargo run --release --example bench  # JS fib(30) vs native Rust fib(30), 10-run average
 ```
 
-Rust structs can derive `serde::Deserialize` and read JavaScript objects
-directly through `Object::get_serde`, or convert a standalone `JsValue` with
+Conversions mirror rquickjs through two context-aware, fallible traits:
+`IntoJs<'js>` converts Rust values into `Value<'js>`, and `FromJs<'js>`
+converts `Value<'js>` back into Rust. Implementations are provided for
+primitives, strings, `Option`, tuples, arrays/slices, vectors, lists, sets,
+maps, smart pointers and interior-mutability wrappers. `Object::get`,
+`Object::set`, `Array::get`, `Array::set`, `Ctx::eval` and `Ctx::value`
+are generic over these traits, so custom structs only need to implement the
+two traits to participate in both directions.
+
+For schema-based conversion, Rust structs can also derive
+`serde::Deserialize` and read JavaScript objects directly through
+`Object::get_serde`, or convert a standalone `JsValue` with
 `es6::from_js_value`. Nested objects, arrays, typed arrays, maps, options,
 tuples and enum variants are supported; `examples/bench.rs` reads its result
 object this way.
