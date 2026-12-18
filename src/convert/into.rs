@@ -6,7 +6,7 @@ use std::hash::BuildHasher;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::{IntoJs, value};
+use super::{IntoAtom, IntoJs, IteratorJs, List, value};
 use crate::api::{Array, Ctx, Function, Object, Value};
 use crate::runtime::{Error, Result};
 use crate::value::JsValue;
@@ -19,22 +19,17 @@ where
     T: IntoJs<'js>,
     I: IntoIterator<Item = T>,
 {
-    let array = ctx.array();
-    for item in iter {
-        array.push(item)?;
-    }
+    let array: Array<'js> = iter.into_iter().collect_js(ctx)?;
     Ok(array.into_value())
 }
+
 fn map_into_object<'js, K, V, I>(ctx: &Ctx<'js>, iter: I) -> Result<Value<'js>>
 where
-    K: ToString,
+    K: IntoAtom<'js>,
     V: IntoJs<'js>,
     I: IntoIterator<Item = (K, V)>,
 {
-    let object = ctx.object();
-    for (key, item) in iter {
-        object.set(&key.to_string(), item)?;
-    }
+    let object: Object<'js> = iter.into_iter().collect_js(ctx)?;
     Ok(object.into_value())
 }
 
@@ -47,6 +42,12 @@ impl<'js> IntoJs<'js> for JsValue {
 impl<'js> IntoJs<'js> for Value<'js> {
     fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
         Ok(self)
+    }
+}
+
+impl<'js, T: IntoJs<'js>> IntoJs<'js> for List<T> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        self.0.into_js(ctx)
     }
 }
 
@@ -235,17 +236,14 @@ where
     for<'a> &'a T: IntoJs<'js>,
 {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        let array = ctx.array();
-        for item in self {
-            array.push(item)?;
-        }
+        let array: Array<'js> = self.iter().collect_js(ctx)?;
         Ok(array.into_value())
     }
 }
 
 impl<'js, K, V, S> IntoJs<'js> for HashMap<K, V, S>
 where
-    K: ToString,
+    K: IntoAtom<'js>,
     V: IntoJs<'js>,
     S: BuildHasher,
 {
@@ -256,7 +254,7 @@ where
 
 impl<'js, K, V> IntoJs<'js> for BTreeMap<K, V>
 where
-    K: ToString,
+    K: IntoAtom<'js>,
     V: IntoJs<'js>,
 {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {

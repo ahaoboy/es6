@@ -1,23 +1,27 @@
-//! Conversion between Rust values and JavaScript values.
+//! Conversion between Rust and JavaScript, mirroring rquickjs.
 //!
-//! The design mirrors `rquickjs`: [`IntoJs`] converts a Rust value into a
-//! context-bound [`Value`], and [`FromJs`] converts a [`Value`] back into a
-//! Rust type. Both directions are fallible and receive the [`Ctx`] so
-//! composite values (arrays, objects, functions) are created with the realm's
-//! prototypes.
+//! The conversion layer is built around four small traits:
 //!
-//! Implementations for primitives, strings, options, tuples, references and
-//! the standard collections live in the `into` and `from` submodules. Domain
-//! types can implement [`IntoJs`] and [`FromJs`] directly, or use the serde
-//! helpers in this module via [`crate::Object`] and [`crate::Value`].
+//! - [`IntoJs`] / [`FromJs`] for values
+//! - [`IntoAtom`] / [`FromAtom`] for object property keys
+//!
+//! plus [`IteratorJs`] / [`FromIteratorJs`] for collecting Rust iterators into
+//! JavaScript arrays and objects. [`List`] adapts tuples to JavaScript arrays,
+//! and [`Coerced`] performs JavaScript-style coercion. Serde support is an
+//! optional `serde` feature and is not part of the default core.
 
+mod atom;
+mod coerce;
 mod from;
 mod into;
+#[cfg(feature = "serde")]
 mod serde_de;
 
+#[cfg(feature = "serde")]
 pub use serde_de::from_js_value;
 
 use crate::api::{Ctx, Value};
+use crate::object::PropKey;
 use crate::runtime::{Error, Result};
 use crate::value::JsValue;
 
@@ -30,6 +34,53 @@ pub trait IntoJs<'js> {
 pub trait FromJs<'js>: Sized {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self>;
 }
+
+/// Convert a Rust value into a JavaScript property key.
+pub trait IntoAtom<'js> {
+    fn into_atom(self, ctx: &Ctx<'js>) -> Result<PropKey>;
+}
+
+/// Convert a JavaScript property key into a Rust value.
+pub trait FromAtom<'js>: Sized {
+    fn from_atom(ctx: &Ctx<'js>, atom: PropKey) -> Result<Self>;
+}
+
+/// Build a JavaScript collection from a Rust iterator.
+pub trait FromIteratorJs<'js, A>: Sized {
+    type Item;
+
+    fn from_iter_js<T>(ctx: &Ctx<'js>, iter: T) -> Result<Self>
+    where
+        T: IntoIterator<Item = A>;
+}
+
+/// Extension trait adding [`Iterator::collect`]-style conversion.
+pub trait IteratorJs<'js, A> {
+    fn collect_js<B>(self, ctx: &Ctx<'js>) -> Result<B>
+    where
+        B: FromIteratorJs<'js, A>;
+}
+
+impl<'js, T, A> IteratorJs<'js, A> for T
+where
+    T: Iterator<Item = A>,
+{
+    fn collect_js<B>(self, ctx: &Ctx<'js>) -> Result<B>
+    where
+        B: FromIteratorJs<'js, A>,
+    {
+        B::from_iter_js(ctx, self)
+    }
+}
+
+/// Wrapper that forces JavaScript coercion instead of strict conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct Coerced<T>(pub T);
+
+/// Helper for converting tuples to and from JavaScript arrays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct List<T>(pub T);
 
 pub(super) fn value<'js>(ctx: &Ctx<'js>, raw: JsValue) -> Value<'js> {
     Value { raw, ctx: *ctx }
@@ -147,8 +198,8 @@ mod tests {
             );
 
             let object = value.as_object().expect("object");
-            assert_eq!(object.get::<i32>("x").expect("x"), 3);
-            assert_eq!(object.get::<i32>("y").expect("y"), 4);
+            assert_eq!(object.get::<_, i32>("x").expect("x"), 3);
+            assert_eq!(object.get::<_, i32>("y").expect("y"), 4);
 
             let evaluated: Point = ctx.eval("({ x: 7, y: 8 })").expect("eval point");
             assert_eq!(evaluated, Point { x: 7, y: 8 });
@@ -176,11 +227,102 @@ mod tests {
             let object = ctx.object();
             object.set("n", 5u32).expect("set u32");
             object.set("label", "ok").expect("set str");
-            assert_eq!(object.get::<u32>("n").expect("get u32"), 5);
-            assert_eq!(object.get::<String>("label").expect("get string"), "ok");
+            assert_eq!(object.get::<_, u32>("n").expect("get u32"), 5);
+            assert_eq!(object.get::<_, String>("label").expect("get string"), "ok");
 
             let value = ctx.value(vec![1i32, 2]).expect("ctx.value");
             assert_eq!(value.get::<Vec<i32>>().expect("value Vec"), vec![1, 2]);
+        });
+    }
+}
+
+#[cfg(test)]
+mod rqjs_parity_tests {
+    use super::*;
+    use crate::api::{Array, Object};
+    use crate::runtime::Runtime;
+    use std::collections::HashMap;
+
+    #[test]
+    fn atoms_and_object_iterators() {
+        let runtime = Runtime::new().expect("runtime");
+        runtime.context().with(|ctx| {
+            let object: Object = ctx.eval("({ a: 1, b: 2 })").expect("object");
+            assert_eq!(object.len(), 2);
+            assert!(!object.is_empty());
+            assert_eq!(object.get::<_, i32>("a").expect("get a"), 1);
+
+            object.set(0usize, 10i32).expect("set numeric key");
+            assert_eq!(object.get::<_, i32>(0usize).expect("get numeric"), 10);
+
+            let keys: Vec<String> = object
+                .keys::<String>()
+                .collect::<Result<Vec<_>>>()
+                .expect("keys");
+            assert_eq!(keys, vec!["0", "a", "b"]);
+
+            let props: HashMap<String, i32> = object
+                .props::<String, i32>()
+                .collect::<Result<_>>()
+                .expect("props");
+            assert_eq!(props.get("a"), Some(&1));
+            assert_eq!(props.get("b"), Some(&2));
+
+            let values: Vec<i32> = object
+                .values::<i32>()
+                .collect::<Result<Vec<_>>>()
+                .expect("values");
+            assert_eq!(values, vec![10, 1, 2]);
+        });
+    }
+
+    #[test]
+    fn collect_js_and_list_roundtrip() {
+        let runtime = Runtime::new().expect("runtime");
+        runtime.context().with(|ctx| {
+            let array: Array = [1i32, 2, 3]
+                .into_iter()
+                .collect_js(&ctx)
+                .expect("collect array");
+            assert_eq!(array.len(), 3);
+            assert_eq!(array.get::<i32>(2).expect("array index"), 3);
+
+            let object: Object = [("a", 1i32), ("b", 2i32)]
+                .into_iter()
+                .collect_js(&ctx)
+                .expect("collect object");
+            assert_eq!(object.get::<_, i32>("b").expect("object b"), 2);
+
+            let list = List((1i32, "two".to_string(), true));
+            let value = list.into_js(&ctx).expect("List into_js");
+            let back: List<(i32, String, bool)> = value.get().expect("List from_js");
+            assert_eq!(back.0, (1, "two".to_string(), true));
+        });
+    }
+
+    #[test]
+    fn map_keys_use_atom_conversion() {
+        let runtime = Runtime::new().expect("runtime");
+        runtime.context().with(|ctx| {
+            let map = HashMap::from([(1i32, "one".to_string()), (2i32, "two".to_string())]);
+            let value = map.clone().into_js(&ctx).expect("map into_js");
+            let back: HashMap<i32, String> = value.get().expect("map from_js");
+            assert_eq!(back, map);
+        });
+    }
+
+    #[test]
+    fn coerced_values_follow_javascript_rules() {
+        let runtime = Runtime::new().expect("runtime");
+        runtime.context().with(|ctx| {
+            let number: Coerced<i32> = ctx.eval("'42'").expect("coerced i32");
+            assert_eq!(number.0, 42);
+            let text: Coerced<String> = ctx.eval("123").expect("coerced string");
+            assert_eq!(text.0, "123");
+            let flag: Coerced<bool> = ctx.eval("''").expect("coerced bool");
+            assert!(!flag.0);
+            let float: Coerced<f64> = ctx.eval("'1.5'").expect("coerced f64");
+            assert_eq!(float.0, 1.5);
         });
     }
 }

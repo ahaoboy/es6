@@ -286,7 +286,9 @@ impl JsValue {
     }
 }
 
-pub use crate::convert::{FromJs, IntoJs};
+pub use crate::convert::{
+    Coerced, FromAtom, FromIteratorJs, FromJs, IntoAtom, IntoJs, IteratorJs, List,
+};
 
 impl Trace for Env {
     #[inline]

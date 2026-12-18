@@ -2,13 +2,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
-use std::fmt::Display;
 use std::hash::{BuildHasher, Hash};
 use std::rc::Rc;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::{FromJs, type_error, type_name};
+use super::{FromAtom, FromJs, List, type_error, type_name};
 use crate::api::{Array, Ctx, Function, Object, Value};
 use crate::runtime::{Error, Result};
 use crate::value::JsValue;
@@ -43,37 +41,6 @@ fn expect_unsigned(value: &Value<'_>, bits: u32, name: &str) -> Result<f64> {
     let upper = 2f64.powi(bits as i32);
     expect_integer(value, 0.0, upper, name)
 }
-fn collect_array<'js, T, C>(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<C>
-where
-    T: FromJs<'js>,
-    C: FromIterator<T>,
-{
-    let array = Array::from_value(&value).ok_or_else(|| type_error(&value, "an array"))?;
-    let mut items = Vec::with_capacity(array.len());
-    for index in 0..array.len() {
-        items.push(array.get::<T>(index)?);
-    }
-    Ok(items.into_iter().collect())
-}
-fn map_from_object<'js, K, V, M>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<M>
-where
-    K: FromStr,
-    K::Err: Display,
-    V: FromJs<'js>,
-    M: Default + Extend<(K, V)>,
-{
-    let object = Object::from_js(ctx, value)?;
-    let mut result = M::default();
-    for key in object.raw.enumerable_keys() {
-        let parsed = key
-            .parse::<K>()
-            .map_err(|error| Error::message(format!("invalid object key '{key}': {error}")))?;
-        let item: Value<'js> = object.get(&key)?;
-        result.extend(std::iter::once((parsed, V::from_js(ctx, item)?)));
-    }
-    Ok(result)
-}
-
 impl<'js> FromJs<'js> for JsValue {
     fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         Ok(value.raw)
@@ -83,6 +50,12 @@ impl<'js> FromJs<'js> for JsValue {
 impl<'js> FromJs<'js> for Value<'js> {
     fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         Ok(value)
+    }
+}
+
+impl<'js, T: FromJs<'js>> FromJs<'js> for List<T> {
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        T::from_js(ctx, value).map(List)
     }
 }
 
@@ -303,19 +276,19 @@ impl<'js, T: FromJs<'js>> FromJs<'js> for RwLock<T> {
 
 impl<'js, T: FromJs<'js>> FromJs<'js> for Vec<T> {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        collect_array(ctx, value)
+        Array::from_js(ctx, value)?.iter::<T>().collect()
     }
 }
 
 impl<'js, T: FromJs<'js>> FromJs<'js> for VecDeque<T> {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        collect_array(ctx, value)
+        Array::from_js(ctx, value)?.iter::<T>().collect()
     }
 }
 
 impl<'js, T: FromJs<'js>> FromJs<'js> for LinkedList<T> {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        collect_array(ctx, value)
+        Array::from_js(ctx, value)?.iter::<T>().collect()
     }
 }
 
@@ -325,7 +298,7 @@ where
     S: BuildHasher + Default,
 {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        collect_array(ctx, value)
+        Array::from_js(ctx, value)?.iter::<T>().collect()
     }
 }
 
@@ -334,23 +307,20 @@ where
     T: FromJs<'js> + Ord,
 {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        collect_array(ctx, value)
+        Array::from_js(ctx, value)?.iter::<T>().collect()
     }
 }
 
 impl<'js, T: FromJs<'js>, const N: usize> FromJs<'js> for [T; N] {
-    fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let array = Array::from_value(&value).ok_or_else(|| type_error(&value, "an array"))?;
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        let array = Array::from_js(ctx, value)?;
         if array.len() != N {
             return Err(Error::message(format!(
                 "expected a JavaScript array of length {N}, found {}",
                 array.len()
             )));
         }
-        let mut items = Vec::with_capacity(N);
-        for index in 0..N {
-            items.push(array.get::<T>(index)?);
-        }
+        let items: Vec<T> = array.iter::<T>().collect::<Result<_>>()?;
         items
             .try_into()
             .map_err(|_| Error::message("array conversion failed"))
@@ -359,24 +329,22 @@ impl<'js, T: FromJs<'js>, const N: usize> FromJs<'js> for [T; N] {
 
 impl<'js, K, V, S> FromJs<'js> for HashMap<K, V, S>
 where
-    K: FromStr + Eq + Hash,
-    K::Err: Display,
+    K: FromAtom<'js> + Eq + Hash,
     V: FromJs<'js>,
     S: BuildHasher + Default,
 {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        map_from_object(ctx, value)
+        Object::from_js(ctx, value)?.props::<K, V>().collect()
     }
 }
 
 impl<'js, K, V> FromJs<'js> for BTreeMap<K, V>
 where
-    K: FromStr + Ord,
-    K::Err: Display,
+    K: FromAtom<'js> + Ord,
     V: FromJs<'js>,
 {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        map_from_object(ctx, value)
+        Object::from_js(ctx, value)?.props::<K, V>().collect()
     }
 }
 

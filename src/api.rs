@@ -6,7 +6,7 @@
 
 use std::marker::PhantomData;
 
-use crate::convert::{FromJs, IntoJs};
+use crate::convert::{FromAtom, FromIteratorJs, FromJs, IntoAtom, IntoJs};
 use crate::module::{Module, ModuleRegistry};
 use crate::object::PropKey;
 use crate::runtime::{Context, Error, Result};
@@ -232,6 +232,7 @@ impl<'js> Value<'js> {
     }
 
     /// Deserialize this value with serde into a Rust type.
+    #[cfg(feature = "serde")]
     pub fn as_serde<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
         crate::convert::from_js_value(self.raw.clone())
     }
@@ -266,21 +267,19 @@ impl<'js> Object<'js> {
 
     /// Read a property as a context-bound value, preserving the lifetime
     /// relationship of the rquickjs API.
-    pub fn get_value(&self, key: &str) -> Result<Value<'js>> {
-        self.get::<Value<'js>>(key)
+    pub fn get_value(&self, key: impl IntoAtom<'js>) -> Result<Value<'js>> {
+        self.get::<_, Value<'js>>(key)
     }
 
-    pub fn get<V: FromJs<'js>>(&self, key: &str) -> Result<V> {
+    pub fn get<K: IntoAtom<'js>, V: FromJs<'js>>(&self, key: K) -> Result<V> {
+        let key = key.into_atom(&self.ctx)?;
         let mut realm = self.ctx.context.realm.borrow_mut();
-        let value = crate::vm::get_value_property(
-            &mut realm,
-            &JsValue::Object(self.raw.to_ref()),
-            &PropKey::from(key),
-        )
-        .map_err(|value| {
-            let message = crate::vm::display_error(&realm, value.clone());
-            Error::from_value(value, message)
-        })?;
+        let value =
+            crate::vm::get_value_property(&mut realm, &JsValue::Object(self.raw.to_ref()), &key)
+                .map_err(|value| {
+                    let message = crate::vm::display_error(&realm, value.clone());
+                    Error::from_value(value, message)
+                })?;
         drop(realm);
         V::from_js(
             &self.ctx,
@@ -292,18 +291,20 @@ impl<'js> Object<'js> {
     }
 
     /// Read a property and deserialize it with serde into a Rust type.
-    pub fn get_serde<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<T> {
-        let value: JsValue = self.get(key)?;
+    #[cfg(feature = "serde")]
+    pub fn get_serde<T: serde::de::DeserializeOwned>(&self, key: impl IntoAtom<'js>) -> Result<T> {
+        let value: JsValue = self.get::<_, JsValue>(key)?;
         crate::convert::from_js_value(value)
     }
 
-    pub fn set<V: IntoJs<'js>>(&self, key: &str, value: V) -> Result<()> {
+    pub fn set<K: IntoAtom<'js>, V: IntoJs<'js>>(&self, key: K, value: V) -> Result<()> {
+        let key = key.into_atom(&self.ctx)?;
         let value = value.into_js(&self.ctx)?;
         let mut realm = self.ctx.context.realm.borrow_mut();
         crate::vm::set_value_property(
             &mut realm,
             &JsValue::Object(self.raw.to_ref()),
-            &PropKey::from(key),
+            &key,
             value.into_raw(),
             true,
         )
@@ -311,6 +312,48 @@ impl<'js> Object<'js> {
             let message = crate::vm::display_error(&realm, value.clone());
             Error::from_value(value, message)
         })
+    }
+
+    fn enumerable_atoms(&self) -> Vec<PropKey> {
+        self.raw
+            .to_ref()
+            .borrow()
+            .enumerable_keys()
+            .into_iter()
+            .filter(|key| !matches!(key, PropKey::Symbol(_)))
+            .collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.enumerable_atoms().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn keys<K: FromAtom<'js>>(&self) -> ObjectKeysIter<'js, K> {
+        ObjectKeysIter {
+            keys: self.enumerable_atoms().into_iter(),
+            ctx: self.ctx,
+            marker: PhantomData,
+        }
+    }
+
+    pub fn props<K: FromAtom<'js>, V: FromJs<'js>>(&self) -> ObjectIter<'js, K, V> {
+        ObjectIter {
+            keys: self.enumerable_atoms().into_iter(),
+            object: self.clone(),
+            marker: PhantomData,
+        }
+    }
+
+    pub fn values<V: FromJs<'js>>(&self) -> ObjectValuesIter<'js, V> {
+        ObjectValuesIter {
+            keys: self.enumerable_atoms().into_iter(),
+            object: self.clone(),
+            marker: PhantomData,
+        }
     }
 
     pub fn is_array(&self) -> bool {
@@ -332,6 +375,109 @@ impl<'js> Object<'js> {
         self.raw
     }
 }
+
+impl<'js, K, V> FromIteratorJs<'js, (K, V)> for Object<'js>
+where
+    K: IntoAtom<'js>,
+    V: IntoJs<'js>,
+{
+    type Item = (PropKey, Value<'js>);
+
+    fn from_iter_js<T>(ctx: &Ctx<'js>, iter: T) -> Result<Self>
+    where
+        T: IntoIterator<Item = (K, V)>,
+    {
+        let object = ctx.object();
+        for (key, value) in iter {
+            object.set(key, value)?;
+        }
+        Ok(object)
+    }
+}
+
+/// Iterator over own enumerable keys of an object.
+pub struct ObjectKeysIter<'js, K> {
+    keys: std::vec::IntoIter<PropKey>,
+    ctx: Ctx<'js>,
+    marker: PhantomData<K>,
+}
+
+impl<'js, K: FromAtom<'js>> Iterator for ObjectKeysIter<'js, K> {
+    type Item = Result<K>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let key = self.keys.next()?;
+        Some(K::from_atom(&self.ctx, key))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.keys.size_hint()
+    }
+}
+
+impl<'js, K: FromAtom<'js>> ExactSizeIterator for ObjectKeysIter<'js, K> {}
+
+impl<'js, K: FromAtom<'js>> std::iter::FusedIterator for ObjectKeysIter<'js, K> {}
+
+/// Iterator over own enumerable `(key, value)` pairs of an object.
+pub struct ObjectIter<'js, K, V> {
+    keys: std::vec::IntoIter<PropKey>,
+    object: Object<'js>,
+    marker: PhantomData<(K, V)>,
+}
+
+impl<'js, K: FromAtom<'js>, V: FromJs<'js>> Iterator for ObjectIter<'js, K, V> {
+    type Item = Result<(K, V)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let key = self.keys.next()?;
+        let converted = match K::from_atom(&self.object.ctx, key.clone()) {
+            Ok(key) => key,
+            Err(error) => return Some(Err(error)),
+        };
+        let value = match self.object.get::<_, Value<'js>>(key) {
+            Ok(value) => value,
+            Err(error) => return Some(Err(error)),
+        };
+        Some(V::from_js(&self.object.ctx, value).map(|value| (converted, value)))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.keys.size_hint()
+    }
+}
+
+impl<'js, K: FromAtom<'js>, V: FromJs<'js>> ExactSizeIterator for ObjectIter<'js, K, V> {}
+
+impl<'js, K: FromAtom<'js>, V: FromJs<'js>> std::iter::FusedIterator for ObjectIter<'js, K, V> {}
+
+/// Iterator over own enumerable values of an object.
+pub struct ObjectValuesIter<'js, V> {
+    keys: std::vec::IntoIter<PropKey>,
+    object: Object<'js>,
+    marker: PhantomData<V>,
+}
+
+impl<'js, V: FromJs<'js>> Iterator for ObjectValuesIter<'js, V> {
+    type Item = Result<V>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let key = self.keys.next()?;
+        let value = match self.object.get::<_, Value<'js>>(key) {
+            Ok(value) => value,
+            Err(error) => return Some(Err(error)),
+        };
+        Some(V::from_js(&self.object.ctx, value))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.keys.size_hint()
+    }
+}
+
+impl<'js, V: FromJs<'js>> ExactSizeIterator for ObjectValuesIter<'js, V> {}
+
+impl<'js, V: FromJs<'js>> std::iter::FusedIterator for ObjectValuesIter<'js, V> {}
 
 /// Array handle.
 #[derive(Clone)]
@@ -363,11 +509,11 @@ impl<'js> Array<'js> {
     }
 
     pub fn get<V: FromJs<'js>>(&self, index: usize) -> Result<V> {
-        self.object.get(&index.to_string())
+        self.object.get(index)
     }
 
     pub fn set<V: IntoJs<'js>>(&self, index: usize, value: V) -> Result<()> {
-        self.object.set(&index.to_string(), value)
+        self.object.set(index, value)
     }
 
     pub fn push<V: IntoJs<'js>>(&self, value: V) -> Result<()> {
@@ -376,12 +522,92 @@ impl<'js> Array<'js> {
         Ok(())
     }
 
+    pub fn iter<T: FromJs<'js>>(&self) -> ArrayIter<'js, T> {
+        ArrayIter {
+            array: self.clone(),
+            index: 0,
+            count: self.len(),
+            marker: PhantomData,
+        }
+    }
+
     pub fn into_object(self) -> Object<'js> {
         self.object
     }
 
     pub fn into_value(self) -> Value<'js> {
         self.object.into_value()
+    }
+}
+
+impl<'js, A: IntoJs<'js>> FromIteratorJs<'js, A> for Array<'js> {
+    type Item = Value<'js>;
+
+    fn from_iter_js<T>(ctx: &Ctx<'js>, iter: T) -> Result<Self>
+    where
+        T: IntoIterator<Item = A>,
+    {
+        let array = ctx.array();
+        for item in iter {
+            array.push(item)?;
+        }
+        Ok(array)
+    }
+}
+
+/// Iterator over JavaScript array elements.
+pub struct ArrayIter<'js, T> {
+    array: Array<'js>,
+    index: usize,
+    count: usize,
+    marker: PhantomData<T>,
+}
+
+impl<'js, T: FromJs<'js>> Iterator for ArrayIter<'js, T> {
+    type Item = Result<T>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index < self.count {
+            let value = self.array.get(self.index);
+            self.index += 1;
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.count - self.index;
+        (len, Some(len))
+    }
+}
+
+impl<'js, T: FromJs<'js>> DoubleEndedIterator for ArrayIter<'js, T> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.index < self.count {
+            self.count -= 1;
+            Some(self.array.get(self.count))
+        } else {
+            None
+        }
+    }
+}
+
+impl<'js, T: FromJs<'js>> ExactSizeIterator for ArrayIter<'js, T> {}
+
+impl<'js, T: FromJs<'js>> std::iter::FusedIterator for ArrayIter<'js, T> {}
+
+impl<'js> IntoIterator for Array<'js> {
+    type Item = Result<Value<'js>>;
+    type IntoIter = ArrayIter<'js, Value<'js>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        ArrayIter {
+            count: self.len(),
+            array: self,
+            index: 0,
+            marker: PhantomData,
+        }
     }
 }
 

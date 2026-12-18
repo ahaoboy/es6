@@ -58,8 +58,9 @@ pub mod value;
 pub mod vm;
 
 pub use api::{Array, Ctx, Function, Object, Value};
+#[cfg(feature = "serde")]
 pub use convert::from_js_value;
-pub use convert::{FromJs, IntoJs};
+pub use convert::{Coerced, FromAtom, FromIteratorJs, FromJs, IntoAtom, IntoJs, IteratorJs, List};
 pub use module::{Module, ModuleRegistry};
 pub use object::Property;
 pub use runtime::{Context, DEFAULT_STACK_SIZE, Error, Result, Runtime, run};

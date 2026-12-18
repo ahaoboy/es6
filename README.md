@@ -94,21 +94,24 @@ cargo run --example pkg   # fs/path/os: print ~/package.json name/version or nul
 cargo run --release --example bench  # JS fib(30) vs native Rust fib(30), 10-run average
 ```
 
-Conversions mirror rquickjs through two context-aware, fallible traits:
-`IntoJs<'js>` converts Rust values into `Value<'js>`, and `FromJs<'js>`
-converts `Value<'js>` back into Rust. Implementations are provided for
-primitives, strings, `Option`, tuples, arrays/slices, vectors, lists, sets,
-maps, smart pointers and interior-mutability wrappers. `Object::get`,
-`Object::set`, `Array::get`, `Array::set`, `Ctx::eval` and `Ctx::value`
-are generic over these traits, so custom structs only need to implement the
-two traits to participate in both directions.
+Conversions mirror rquickjs's conversion layer:
 
-For schema-based conversion, Rust structs can also derive
-`serde::Deserialize` and read JavaScript objects directly through
-`Object::get_serde`, or convert a standalone `JsValue` with
-`es6::from_js_value`. Nested objects, arrays, typed arrays, maps, options,
-tuples and enum variants are supported; `examples/bench.rs` reads its result
-object this way.
+- `IntoJs<'js>` / `FromJs<'js>` convert Rust values and `Value<'js>`.
+- `IntoAtom<'js>` / `FromAtom<'js>` convert object property keys;
+  `Object::get`/`set`/`keys`/`props`/`values` use them.
+- `IteratorJs::collect_js` and `FromIteratorJs` collect Rust iterators into
+  JavaScript `Array` and `Object` values.
+- `List` adapts tuples to JavaScript arrays and `Coerced<T>` performs
+  JavaScript coercion.
+
+Implementations cover primitives, strings, `Option`, tuples, arrays/slices,
+vectors, lists, sets, maps, smart pointers and interior-mutability wrappers.
+Custom structs implement `FromJs`/`IntoJs` directly; `examples/bench.rs`
+demonstrates manual `FromJs` conversion of its result object.
+
+Schema-based serde conversion is an optional `serde` feature and is not part
+of the default core. Enable it with `--features serde` to use
+`Object::get_serde`, `Value::as_serde` and `es6::from_js_value`.
 
 When embedding from a regular binary, `es6::run(f)` executes a closure on the
 recommended large native stack and removes the need to manually configure a
