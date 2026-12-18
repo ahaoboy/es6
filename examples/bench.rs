@@ -23,8 +23,8 @@ const BENCH_SCRIPT: &str = r#"
 import jsFib from "fib_js";
 import rsFib from "fib_rs";
 
-const n = __FIB_N__;
-const rounds = __ROUNDS__;
+const n = globalThis.FIB_N;
+const rounds = globalThis.ROUNDS;
 
 function measure(fn) {
     let total = 0;
@@ -97,10 +97,12 @@ fn bench() -> Result<()> {
     modules.register("fib_rs", JsValue::Object(host.into_ref()));
 
     ctx.with(|ctx| -> Result<()> {
-        let script = BENCH_SCRIPT
-            .replace("__FIB_N__", &FIB_N.to_string())
-            .replace("__ROUNDS__", &ROUNDS.to_string());
-        let exports = ctx.eval_module("bench", &script)?;
+        // Inject benchmark parameters via globalThis instead of modifying the
+        // module source string.
+        let globals = ctx.globals();
+        globals.set("FIB_N", FIB_N as f64)?;
+        globals.set("ROUNDS", ROUNDS as f64)?;
+        let exports = ctx.eval_module("bench", BENCH_SCRIPT)?;
         let default: JsValue = exports.get("default")?;
         let result = default
             .as_object()

@@ -17,6 +17,11 @@ export default function fib(n) {
 }
 "#;
 
+const MAIN_SCRIPT: &str = r#"
+import fib from "fib";
+export default fib(globalThis.FIB_N);
+"#;
+
 fn main() {
     if let Err(error) = es6::run(fib) {
         eprintln!("{error}");
@@ -40,10 +45,15 @@ fn fib() -> Result<()> {
     let modules = runtime.modules();
     modules.define("fib", FIB_MODULE)?;
 
+    // Inject the test parameter through globalThis; no source rewriting.
+    runtime
+        .context()
+        .global()
+        .set("FIB_N", es6::JsValue::number(FIB_N as f64));
+
     // Execute the entry module; static `import fib from "fib"` resolves the
     // JavaScript module registered above and reads its `default` export.
-    let main_script = format!("import fib from \"fib\";\nexport default fib({FIB_N});\n");
-    let exports = modules.eval("main", &main_script)?;
+    let exports = modules.eval("main", MAIN_SCRIPT)?;
     let answer: f64 = exports.get("default")?;
 
     println!("fib({FIB_N}) = {answer}");
