@@ -1,0 +1,292 @@
+//! [`IntoJs`] implementations for standard Rust types.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
+use std::hash::BuildHasher;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, RwLock};
+
+use super::{IntoJs, value};
+use crate::api::{Array, Ctx, Function, Object, Value};
+use crate::runtime::{Error, Result};
+use crate::value::JsValue;
+fn raw_object<'js>(ctx: &Ctx<'js>, object: crate::object::Object) -> Value<'js> {
+    value(ctx, JsValue::Object(object.into_ref()))
+}
+
+fn array_from_iter<'js, T, I>(ctx: &Ctx<'js>, iter: I) -> Result<Value<'js>>
+where
+    T: IntoJs<'js>,
+    I: IntoIterator<Item = T>,
+{
+    let array = ctx.array();
+    for item in iter {
+        array.push(item)?;
+    }
+    Ok(array.into_value())
+}
+fn map_into_object<'js, K, V, I>(ctx: &Ctx<'js>, iter: I) -> Result<Value<'js>>
+where
+    K: ToString,
+    V: IntoJs<'js>,
+    I: IntoIterator<Item = (K, V)>,
+{
+    let object = ctx.object();
+    for (key, item) in iter {
+        object.set(&key.to_string(), item)?;
+    }
+    Ok(object.into_value())
+}
+
+impl<'js> IntoJs<'js> for JsValue {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(value(ctx, self))
+    }
+}
+
+impl<'js> IntoJs<'js> for Value<'js> {
+    fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(self)
+    }
+}
+
+impl<'js> IntoJs<'js> for () {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(value(ctx, JsValue::Undefined))
+    }
+}
+
+impl<'js> IntoJs<'js> for bool {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(value(ctx, JsValue::Bool(self)))
+    }
+}
+
+macro_rules! into_js_numbers {
+    ($($type:ty),* $(,)?) => {
+        $(
+            impl<'js> IntoJs<'js> for $type {
+                fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+                    Ok(value(ctx, JsValue::number(self as f64)))
+                }
+            }
+        )*
+    };
+}
+
+into_js_numbers!(i8, i16, i32, i64, u8, u16, u32, u64, isize, usize, f32, f64);
+
+impl<'js> IntoJs<'js> for char {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(value(ctx, JsValue::string(self.to_string())))
+    }
+}
+
+impl<'js> IntoJs<'js> for &str {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(value(ctx, JsValue::string(self)))
+    }
+}
+
+impl<'js> IntoJs<'js> for String {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(value(ctx, JsValue::string(self)))
+    }
+}
+
+impl<'js, T> IntoJs<'js> for &T
+where
+    T: IntoJs<'js> + Clone,
+{
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        self.clone().into_js(ctx)
+    }
+}
+
+impl<'js> IntoJs<'js> for Object<'js> {
+    fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(self.into_value())
+    }
+}
+
+impl<'js> IntoJs<'js> for Array<'js> {
+    fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(self.into_value())
+    }
+}
+
+impl<'js> IntoJs<'js> for Function<'js> {
+    fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(self.into_value())
+    }
+}
+
+impl<'js> IntoJs<'js> for crate::object::Object {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(raw_object(ctx, self))
+    }
+}
+
+impl<'js> IntoJs<'js> for crate::object::Function {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(raw_object(ctx, self.as_object()))
+    }
+}
+
+impl<'js> IntoJs<'js> for crate::object::Array {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(raw_object(ctx, self.into_object()))
+    }
+}
+
+impl<'js, T: IntoJs<'js>> IntoJs<'js> for Option<T> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        match self {
+            Some(value) => value.into_js(ctx),
+            None => Ok(value(ctx, JsValue::Undefined)),
+        }
+    }
+}
+
+impl<'js, T: IntoJs<'js>> IntoJs<'js> for Box<T> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        (*self).into_js(ctx)
+    }
+}
+
+impl<'js, T: IntoJs<'js> + Clone> IntoJs<'js> for Rc<T> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        (*self).clone().into_js(ctx)
+    }
+}
+
+impl<'js, T: IntoJs<'js> + Clone> IntoJs<'js> for Arc<T> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        (*self).clone().into_js(ctx)
+    }
+}
+
+impl<'js, T: IntoJs<'js> + Copy> IntoJs<'js> for Cell<T> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        self.into_inner().into_js(ctx)
+    }
+}
+
+impl<'js, T: IntoJs<'js> + Clone> IntoJs<'js> for RefCell<T> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        self.into_inner().into_js(ctx)
+    }
+}
+
+impl<'js, T: IntoJs<'js>> IntoJs<'js> for Mutex<T> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        self.into_inner()
+            .map_err(|_| Error::message("mutex was poisoned"))?
+            .into_js(ctx)
+    }
+}
+
+impl<'js, T: IntoJs<'js>> IntoJs<'js> for RwLock<T> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        self.into_inner()
+            .map_err(|_| Error::message("rwlock was poisoned"))?
+            .into_js(ctx)
+    }
+}
+
+impl<'js, T: IntoJs<'js>> IntoJs<'js> for Vec<T> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        array_from_iter(ctx, self)
+    }
+}
+
+impl<'js, T: IntoJs<'js>> IntoJs<'js> for VecDeque<T> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        array_from_iter(ctx, self)
+    }
+}
+
+impl<'js, T: IntoJs<'js>> IntoJs<'js> for LinkedList<T> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        array_from_iter(ctx, self)
+    }
+}
+
+impl<'js, T: IntoJs<'js>, S: BuildHasher> IntoJs<'js> for HashSet<T, S> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        array_from_iter(ctx, self)
+    }
+}
+
+impl<'js, T: IntoJs<'js>> IntoJs<'js> for BTreeSet<T> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        array_from_iter(ctx, self)
+    }
+}
+
+impl<'js, T: IntoJs<'js>, const N: usize> IntoJs<'js> for [T; N] {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        array_from_iter(ctx, self)
+    }
+}
+
+impl<'js, T> IntoJs<'js> for &[T]
+where
+    for<'a> &'a T: IntoJs<'js>,
+{
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        let array = ctx.array();
+        for item in self {
+            array.push(item)?;
+        }
+        Ok(array.into_value())
+    }
+}
+
+impl<'js, K, V, S> IntoJs<'js> for HashMap<K, V, S>
+where
+    K: ToString,
+    V: IntoJs<'js>,
+    S: BuildHasher,
+{
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        map_into_object(ctx, self)
+    }
+}
+
+impl<'js, K, V> IntoJs<'js> for BTreeMap<K, V>
+where
+    K: ToString,
+    V: IntoJs<'js>,
+{
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        map_into_object(ctx, self)
+    }
+}
+
+macro_rules! tuple_into_impls {
+    ($(($($name:ident),+))+) => {
+        $(
+            impl<'js, $($name: IntoJs<'js>),+> IntoJs<'js> for ($($name,)+) {
+                #[allow(non_snake_case)]
+                fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+                    let array = ctx.array();
+                    let ($($name,)+) = self;
+                    $(array.push($name)?;)+
+                    Ok(array.into_value())
+                }
+            }
+        )+
+    };
+}
+
+tuple_into_impls! {
+    (A)
+    (A, B)
+    (A, B, C)
+    (A, B, C, D)
+    (A, B, C, D, E)
+    (A, B, C, D, E, F)
+    (A, B, C, D, E, F, G)
+    (A, B, C, D, E, F, G, H)
+}
