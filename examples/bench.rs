@@ -59,6 +59,34 @@ export default {
 };
 "#;
 
+/// Typed Rust view of the object returned by the benchmark module.
+#[derive(Debug)]
+struct BenchResult {
+    n: u64,
+    rounds: u64,
+    js_total_ms: f64,
+    js_avg_ms: f64,
+    rust_total_ms: f64,
+    rust_avg_ms: f64,
+    speedup: f64,
+}
+
+impl es6::FromJs for BenchResult {
+    fn from_js(value: JsValue) -> Option<Self> {
+        let object = value.as_object()?;
+        let num = |key: &str| object.get(key).as_number().unwrap_or(0.0);
+        Some(Self {
+            n: num("n") as u64,
+            rounds: num("rounds") as u64,
+            js_total_ms: num("jsTotalMs"),
+            js_avg_ms: num("jsAvgMs"),
+            rust_total_ms: num("rustTotalMs"),
+            rust_avg_ms: num("rustAvgMs"),
+            speedup: num("speedup"),
+        })
+    }
+}
+
 fn fib_rust(n: u64) -> u64 {
     if n <= 1 {
         n
@@ -103,28 +131,22 @@ fn bench() -> Result<()> {
         globals.set("FIB_N", FIB_N as f64)?;
         globals.set("ROUNDS", ROUNDS as f64)?;
         let exports = ctx.eval_module("bench", BENCH_SCRIPT)?;
-        let default: JsValue = exports.get("default")?;
-        let result = default
-            .as_object()
-            .ok_or_else(|| es6::Error::message("benchmark result is not an object"))?;
-        let n = result.get("n").as_number().unwrap_or(0.0);
-        let rounds = result.get("rounds").as_number().unwrap_or(0.0);
-        let js_total_ms = result.get("jsTotalMs").as_number().unwrap_or(0.0);
-        let js_avg_ms = result.get("jsAvgMs").as_number().unwrap_or(0.0);
-        let rust_total_ms = result.get("rustTotalMs").as_number().unwrap_or(0.0);
-        let rust_avg_ms = result.get("rustAvgMs").as_number().unwrap_or(0.0);
-        let speedup = result.get("speedup").as_number().unwrap_or(0.0);
+        // `api::Object::get` converts the JS object directly through FromJs.
+        let result: BenchResult = exports.get("default")?;
 
-        println!("fib({}) benchmark ({} rounds)", n as u64, rounds as u64);
+        println!(
+            "fib({}) benchmark ({} rounds)",
+            result.n, result.rounds
+        );
         println!(
             "  JS  : avg {:>9.3} ms/call (total {:>4} ms / {} calls)",
-            js_avg_ms, js_total_ms as u64, rounds as u64
+            result.js_avg_ms, result.js_total_ms as u64, result.rounds
         );
         println!(
             "  Rust: avg {:>9.3} ms/call (total {:>4} ms / {} calls)",
-            rust_avg_ms, rust_total_ms as u64, rounds as u64
+            result.rust_avg_ms, result.rust_total_ms as u64, result.rounds
         );
-        println!("  Rust is {speedup:.1}x faster");
+        println!("  Rust is {:.1}x faster", result.speedup);
         Ok(())
     })
 }
