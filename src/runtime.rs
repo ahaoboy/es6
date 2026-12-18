@@ -793,6 +793,35 @@ pub struct Runtime {
     context: Context,
 }
 
+/// Native stack size used for the interpreter by [`run`] and the CLI.
+pub const DEFAULT_STACK_SIZE: usize = 64 * 1024 * 1024;
+
+/// Run an interpreter closure on a worker thread with a large native stack.
+///
+/// The VM calls JavaScript functions recursively on the native stack; using
+/// this helper removes the need for every example or embedder to repeat a
+/// manual `thread::Builder` setup.
+pub fn run<F>(f: F) -> Result<()>
+where
+    F: FnOnce() -> Result<()> + Send,
+{
+    let outcome = std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("es6".into())
+            .stack_size(DEFAULT_STACK_SIZE)
+            .spawn_scoped(scope, move || f().map_err(|error| error.to_string()));
+        match handle {
+            Ok(handle) => match handle.join() {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(message)) => Err(message),
+                Err(_) => Err("interpreter thread panicked".to_owned()),
+            },
+            Err(error) => Err(format!("failed to start interpreter thread: {error}")),
+        }
+    });
+    outcome.map_err(Error::message)
+}
+
 /// QuickJS `JS_NewRuntime` (quickjs.c:2430) equivalent.
 impl Runtime {
     pub fn new() -> Result<Self> {

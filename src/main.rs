@@ -39,10 +39,9 @@ fn main() -> ExitCode {
     // The interpreter uses the native stack for JS calls, like QuickJS'
     // explicit stack limit; give deeply recursive programs the same headroom
     // a standalone qjs build has.
-    const STACK_SIZE: usize = 64 * 1024 * 1024;
     match std::thread::Builder::new()
         .name("es6".into())
-        .stack_size(STACK_SIZE)
+        .stack_size(es6::DEFAULT_STACK_SIZE)
         .spawn(run_main)
     {
         Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),

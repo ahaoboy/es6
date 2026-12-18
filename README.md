@@ -84,8 +84,18 @@ fn main() -> Result<()> {
 
 `Runtime::define_module` and `Context::define_module` are shorthands for
 registering a single module, while `Runtime::register_module` /
-`ModuleRegistry::register` inject host values into the same loader. Full runnable
-example: `cargo run --example fib_module`.
+`ModuleRegistry::register` inject host values into the same loader.
+
+Runnable examples:
+
+```sh
+cargo run --example fib   # JS fib module + import/export default -> 55
+cargo run --example pkg   # fs/path/os: print ~/package.json name/version or null
+```
+
+When embedding from a regular binary, `es6::run(f)` executes a closure on the
+recommended large native stack and removes the need to manually configure a
+`thread::Builder` in every entry point.
 
 ## Garbage collection
 

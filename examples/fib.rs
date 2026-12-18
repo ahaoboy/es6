@@ -3,10 +3,8 @@
 //! Run with:
 //!
 //! ```sh
-//! cargo run --example fib_module
+//! cargo run --example fib
 //! ```
-
-use std::process::ExitCode;
 
 use es6::Result;
 
@@ -21,33 +19,14 @@ import fib from "fib";
 export default fib(10);
 "#;
 
-fn main() -> ExitCode {
-    // Like the CLI, run the interpreter with a generous native stack: deep
-    // JavaScript recursion and debug-build VM frames need more than the
-    // default Windows main-thread stack.
-    match std::thread::Builder::new()
-        .name("fib-module".into())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| match run() {
-            Ok(()) => true,
-            Err(error) => {
-                eprintln!("{error}");
-                false
-            }
-        })
-    {
-        Ok(handle) => match handle.join() {
-            Ok(true) => ExitCode::SUCCESS,
-            Ok(false) | Err(_) => ExitCode::FAILURE,
-        },
-        Err(error) => {
-            eprintln!("failed to start interpreter thread: {error}");
-            ExitCode::FAILURE
-        }
+fn main() {
+    if let Err(error) = es6::run(fib) {
+        eprintln!("{error}");
+        std::process::exit(1);
     }
 }
 
-fn run() -> Result<()> {
+fn fib() -> Result<()> {
     let runtime = es6::Runtime::new()?;
 
     // A ModuleRegistry compiles module definitions once and evaluates them
