@@ -47,19 +47,17 @@ jobs:
           url: |-
             https://github.com/ahaoboy/mujs-build
             https://github.com/quickjs-ng/quickjs
+            https://github.com/ahaoboy/mujs-react/releases/download/nightly/babel.zip -d ./
+            https://github.com/ahaoboy/js-engine-benchmark/releases/download/nightly/run.js -d ./
 
       - name: bench
         run: |
-          curl -L -o run.js https://github.com/ahaoboy/js-engine-benchmark/releases/download/nightly/run.js
-
           mujs run.js
           qjs run.js
           es6 run.js
 
       - name: react
         run: |
-          curl -L -o babel.zip "https://github.com/ahaoboy/mujs-react/releases/download/nightly/babel.zip" && unzip -j babel.zip "index.js" -d .
-
           mujs index.js
           qjs index.js
           es6 index.js
