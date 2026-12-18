@@ -9,6 +9,10 @@
 
 use es6::{IntoJs, JsValue, Result};
 
+/// Input and repeat count for the benchmark; change these to test other runs.
+const FIB_N: u64 = 30;
+const ROUNDS: u64 = 10;
+
 const JS_FIB: &str = r#"
 export default function fib(n) {
     return n <= 1 ? n : fib(n - 1) + fib(n - 2);
@@ -19,8 +23,8 @@ const BENCH_SCRIPT: &str = r#"
 import jsFib from "fib_js";
 import rsFib from "fib_rs";
 
-const n = 30;
-const rounds = 10;
+const n = __FIB_N__;
+const rounds = __ROUNDS__;
 
 function measure(fn) {
     let total = 0;
@@ -93,7 +97,10 @@ fn bench() -> Result<()> {
     modules.register("fib_rs", JsValue::Object(host.into_ref()));
 
     ctx.with(|ctx| -> Result<()> {
-        let exports = ctx.eval_module("bench", BENCH_SCRIPT)?;
+        let script = BENCH_SCRIPT
+            .replace("__FIB_N__", &FIB_N.to_string())
+            .replace("__ROUNDS__", &ROUNDS.to_string());
+        let exports = ctx.eval_module("bench", &script)?;
         let default: JsValue = exports.get("default")?;
         let result = default
             .as_object()
