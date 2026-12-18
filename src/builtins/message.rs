@@ -39,14 +39,7 @@ fn make_port(realm: &mut Realm) -> JsResult<Object> {
     let port = Object::from_ref(realm.object());
     port.define(
         "onmessage",
-        Property {
-            value: JsValue::Null,
-            get: None,
-            set: None,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-        },
+        Property::new(JsValue::Null, None, None, true, true, true),
     );
     let post = realm.native_function("postMessage", 1, post_message);
     let close = realm.native_function("close", 0, close_port);

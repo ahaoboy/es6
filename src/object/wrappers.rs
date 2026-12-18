@@ -192,6 +192,7 @@ impl Function {
     pub fn as_object(&self) -> Object {
         Object::from_ref(Gc::new(GcRefCell::new(ObjectData::new_function(
             self.inner.clone(),
+            None,
         ))))
     }
 }

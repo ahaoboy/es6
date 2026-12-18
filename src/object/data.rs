@@ -171,7 +171,8 @@ pub struct JsFunction {
     /// C-function-data variant: `data_fn` receives the shared `data` cell as
     /// its last argument (quickjs `js_c_function_data`, quickjs.c:6595).
     pub native_data: Option<DataFn>,
-    pub data: NativeData,
+    /// Native data cell, allocated lazily only for the `native_data` variant.
+    pub data: Option<NativeData>,
     pub def: Option<Rc<FunctionDef>>,
     pub env: Option<EnvRef>,
     pub bound: Option<BoundFunction>,
@@ -218,7 +219,7 @@ impl JsFunction {
             length,
             native: Some(Rc::new(function)),
             native_data: None,
-            data: Gc::new(GcRefCell::new(Vec::new())),
+            data: None,
             def: None,
             env: None,
             bound: None,
@@ -360,7 +361,7 @@ pub enum ObjectKind {
     /// Generator object: the bytecode function plus its suspended frame,
     /// the equivalent of QuickJS `JS_CLASS_GENERATOR` (quickjs.c:20871
     /// `OP_yield` suspension).
-    Generator(GeneratorData),
+    Generator(Box<GeneratorData>),
     Error,
 }
 
@@ -424,10 +425,11 @@ pub struct PromiseData {
     pub handled: bool,
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for JsFunction {
+impl crate::gc::Trace for JsFunction {
     crate::gc::custom_trace!(this, mark, tracer, {
-        mark(&this.data, tracer);
+        if let Some(data) = &this.data {
+            mark(data, tracer);
+        }
         if let Some(env) = &this.env {
             mark(env, tracer);
         }
@@ -441,8 +443,7 @@ unsafe impl crate::gc::Trace for JsFunction {
     });
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for BoundFunction {
+impl crate::gc::Trace for BoundFunction {
     crate::gc::custom_trace!(this, mark, tracer, {
         mark(&this.target, tracer);
         mark(&this.this, tracer);
@@ -452,8 +453,7 @@ unsafe impl crate::gc::Trace for BoundFunction {
     });
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for ArrayData {
+impl crate::gc::Trace for ArrayData {
     crate::gc::custom_trace!(this, mark, tracer, {
         for value in this.items.iter().flatten() {
             mark(value, tracer);
@@ -461,27 +461,23 @@ unsafe impl crate::gc::Trace for ArrayData {
     });
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for ArrayBufferData {
+impl crate::gc::Trace for ArrayBufferData {
     crate::gc::empty_trace!();
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for DataViewData {
+impl crate::gc::Trace for DataViewData {
     crate::gc::custom_trace!(this, mark, tracer, {
         mark(&this.buffer, tracer);
     });
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for TypedArrayData {
+impl crate::gc::Trace for TypedArrayData {
     crate::gc::custom_trace!(this, mark, tracer, {
         mark(&this.buffer, tracer);
     });
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for GeneratorData {
+impl crate::gc::Trace for GeneratorData {
     crate::gc::custom_trace!(this, mark, tracer, {
         mark(&this.function, tracer);
         mark(&this.this, tracer);
@@ -492,8 +488,7 @@ unsafe impl crate::gc::Trace for GeneratorData {
     });
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for GeneratorState {
+impl crate::gc::Trace for GeneratorState {
     crate::gc::custom_trace!(this, mark, tracer, {
         if let GeneratorState::SuspendedYield(frame) = this {
             mark(&**frame, tracer);
@@ -501,8 +496,7 @@ unsafe impl crate::gc::Trace for GeneratorState {
     });
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for PromiseReaction {
+impl crate::gc::Trace for PromiseReaction {
     crate::gc::custom_trace!(this, mark, tracer, {
         if let Some(value) = &this.on_fulfilled {
             mark(value, tracer);
@@ -516,8 +510,7 @@ unsafe impl crate::gc::Trace for PromiseReaction {
     });
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for PromiseData {
+impl crate::gc::Trace for PromiseData {
     crate::gc::custom_trace!(this, mark, tracer, {
         mark(&this.value, tracer);
         for reaction in &this.reactions {
@@ -526,15 +519,13 @@ unsafe impl crate::gc::Trace for PromiseData {
     });
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for MapKey {
+impl crate::gc::Trace for MapKey {
     crate::gc::custom_trace!(this, mark, tracer, {
         mark(&this.0, tracer);
     });
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for ObjectKind {
+impl crate::gc::Trace for ObjectKind {
     crate::gc::custom_trace!(this, mark, tracer, {
         match this {
             ObjectKind::Array(data) => mark(data, tracer),

@@ -154,7 +154,7 @@ fn property_is_enumerable(
     let data = data.borrow();
     let enumerable = data
         .get_own(&key)
-        .map(|property| property.enumerable)
+        .map(|property| property.enumerable())
         .unwrap_or_else(|| {
             if let crate::object::ObjectKind::Array(array) = &data.kind {
                 key.index().is_some_and(|index| index < array.length)
@@ -358,7 +358,7 @@ fn descriptor_from_object(
     } else {
         existing
             .as_ref()
-            .is_some_and(|property| property.enumerable)
+            .is_some_and(|property| property.enumerable())
     };
     let configurable = if has("configurable") {
         let value =
@@ -367,7 +367,7 @@ fn descriptor_from_object(
     } else {
         existing
             .as_ref()
-            .is_some_and(|property| property.configurable)
+            .is_some_and(|property| property.configurable())
     };
     let accessor = has("get") || has("set") || existing.as_ref().is_some_and(Property::is_accessor);
     if accessor {
@@ -376,27 +376,27 @@ fn descriptor_from_object(
             if !get.is_undefined() && !get.is_function() {
                 return Err(realm.type_error("Getter must be a function"));
             }
-            (!get.is_undefined()).then_some(Box::new(get))
+            (!get.is_undefined()).then_some(get)
         } else {
-            existing.as_ref().and_then(|property| property.get.clone())
+            existing.as_ref().and_then(Property::getter_owned)
         };
         let set = if has("set") {
             let set = crate::vm::get_value_property(realm, descriptor, &PropKey::from("set"))?;
             if !set.is_undefined() && !set.is_function() {
                 return Err(realm.type_error("Setter must be a function"));
             }
-            (!set.is_undefined()).then_some(Box::new(set))
+            (!set.is_undefined()).then_some(set)
         } else {
-            existing.as_ref().and_then(|property| property.set.clone())
+            existing.as_ref().and_then(Property::setter_owned)
         };
-        return Ok(Property {
-            value: JsValue::Undefined,
+        return Ok(Property::new(
+            JsValue::Undefined,
             get,
             set,
-            writable: false,
+            false,
             enumerable,
             configurable,
-        });
+        ));
     }
     let existing = existing.filter(|property| !property.is_accessor());
     let value = if has("value") {
@@ -411,16 +411,18 @@ fn descriptor_from_object(
         let value = crate::vm::get_value_property(realm, descriptor, &PropKey::from("writable"))?;
         crate::vm::to_boolean(&value)
     } else {
-        existing.as_ref().is_some_and(|property| property.writable)
+        existing
+            .as_ref()
+            .is_some_and(|property| property.writable())
     };
-    Ok(Property {
+    Ok(Property::new(
         value,
-        get: None,
-        set: None,
+        None,
+        None,
         writable,
         enumerable,
         configurable,
-    })
+    ))
 }
 
 fn to_object(realm: &mut Realm, value: JsValue) -> JsResult<Object> {
@@ -453,11 +455,11 @@ fn get_own_property_descriptor(
         let data = data.borrow();
         match data.get_own(&key) {
             Some(property) => (
-                property.writable,
-                property.enumerable,
-                property.configurable,
-                property.get.as_deref().cloned(),
-                property.set.as_deref().cloned(),
+                property.writable(),
+                property.enumerable(),
+                property.configurable(),
+                property.getter_owned(),
+                property.setter_owned(),
                 property.is_accessor(),
             ),
             // Virtual properties: dense elements and exotic built-in
@@ -562,8 +564,8 @@ fn freeze(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult
     let mut data = reference.borrow_mut();
     data.extensible = false;
     for property in data.props.iter_mut() {
-        property.writable = false;
-        property.configurable = false;
+        property.set_writable(false);
+        property.set_configurable(false);
     }
     let _ = realm;
     Ok(JsValue::Object(object.to_ref()))
@@ -577,7 +579,7 @@ fn is_frozen(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsRes
         && data
             .props
             .iter()
-            .all(|property| !property.writable && !property.configurable);
+            .all(|property| !property.writable() && !property.configurable());
     let _ = realm;
     Ok(JsValue::Bool(frozen))
 }
@@ -588,7 +590,7 @@ fn seal(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<J
     let mut data = reference.borrow_mut();
     data.extensible = false;
     for property in data.props.iter_mut() {
-        property.configurable = false;
+        property.set_configurable(false);
     }
     let _ = realm;
     Ok(JsValue::Object(object.to_ref()))
@@ -598,7 +600,7 @@ fn is_sealed(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsRes
     let object = require_object(realm, &arg(arguments, 0))?;
     let data = object.to_ref();
     let data = data.borrow();
-    let sealed = !data.extensible && data.props.iter().all(|property| !property.configurable);
+    let sealed = !data.extensible && data.props.iter().all(|property| !property.configurable());
     let _ = realm;
     Ok(JsValue::Bool(sealed))
 }

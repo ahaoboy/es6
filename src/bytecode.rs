@@ -58,6 +58,11 @@ pub struct FunctionDef {
     /// variables; uncaptured locals stay in stack slots (`JSStackFrame`,
     /// quickjs.c:427).
     pub use_env: bool,
+    /// True when the function needs a fresh environment frame of its own.
+    /// Functions that only read an enclosing function's captured bindings
+    /// can reuse the parent environment directly instead of allocating an
+    /// empty frame on every call.
+    pub own_env: bool,
     pub length: u32,
     pub is_arrow: bool,
     pub is_async: bool,
@@ -98,6 +103,7 @@ impl FunctionDef {
                 prop_caches: Vec::new(),
                 env_size: 0,
                 use_env: false,
+                own_env: false,
                 length: 0,
                 is_arrow: false,
                 is_async: false,
@@ -342,6 +348,9 @@ pub enum Op {
     BitAnd,
     BitOr,
     BitXor,
+    /// `x | 0`: coerce the top of stack to Int32 (the common wasm-style
+    /// truncation idiom), avoiding a constant push and generic bitwise op.
+    ToInt32,
     Shl,
     Shr,
     UShr,
@@ -529,6 +538,9 @@ pub enum Op {
 
     PushEnv(u16),
     PopEnv,
+    /// Flat lexical scope without an environment frame (no captured bindings).
+    PushScope(u16),
+    PopScope,
     Closure(u32),
     /// `export * from "m"`: copy every own export of the module on top of the
     /// stack into the exports object below it, skipping `default`

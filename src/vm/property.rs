@@ -116,13 +116,30 @@ pub(crate) fn cached_get_const(
             if let Some(slot) = slot
                 && let Some(property) = data.props.get(slot as usize)
             {
-                if let Some(getter) = property.get.as_deref() {
+                if let Some(getter) = property.getter() {
                     let getter = getter.clone();
                     drop(entry);
                     drop(data);
                     return call_value(realm, getter, object.clone(), &[]);
                 }
                 return Ok(property.value.clone());
+            }
+            // Exotic own properties (`array.length`, typed-array metadata,
+            // boxed string characters) do not live in the shape; handle the
+            // common array length read without falling out of line.
+            if matches!(
+                &entry.key,
+                Some(PropKey::Str(name)) if name.as_ref() == "length"
+            ) {
+                match &data.kind {
+                    crate::object::ObjectKind::Array(array) => {
+                        return Ok(JsValue::number(array.length as f64));
+                    }
+                    crate::object::ObjectKind::TypedArray(array) => {
+                        return Ok(JsValue::number(array.length as f64));
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -140,6 +157,28 @@ fn cached_get_const_slow(
     index: u32,
     cache: &std::cell::RefCell<PropCache>,
 ) -> JsResult<JsValue> {
+    let key = {
+        let mut entry = cache.borrow_mut();
+        if let Some(key) = &entry.key {
+            key.clone()
+        } else {
+            let key = property_key_from_constant(definition, index)?;
+            entry.key = Some(key.clone());
+            key
+        }
+    };
+    if let JsValue::String(text) = object {
+        if matches!(&key, PropKey::Str(name) if name.as_ref() == "length") {
+            return Ok(JsValue::number(crate::object::utf16_len(text) as f64));
+        }
+        if let Some(index) = key.index()
+            && let Some(ch) = crate::object::utf16_char(text, index)
+        {
+            return Ok(JsValue::string(ch));
+        }
+        let prototype = JsValue::Object(realm.string_proto.clone());
+        return cached_get_property(realm, &prototype, &key, cache);
+    }
     if let JsValue::Object(object_ref) = object {
         let data = object_ref.borrow();
         let entry = cache.borrow();
@@ -147,7 +186,9 @@ fn cached_get_const_slow(
         let cached = if let Some(slot) = entry.poly_own(shape) {
             data.props
                 .get(slot as usize)
-                .map(|property| (property.value.clone(), property.get.as_deref().cloned()))
+                .map(|property| (property.value.clone(), property.getter_owned()))
+        } else if let Some(value) = data.get_array_value(&key) {
+            return Ok(value);
         } else if entry.valid
             && !entry.own
             && (entry.object_shape == shape || entry.poly_proto(shape))
@@ -166,7 +207,7 @@ fn cached_get_const_slow(
         } else if entry.valid && entry.own && entry.object_shape == shape {
             data.props
                 .get(entry.index as usize)
-                .map(|property| (property.value.clone(), property.get.as_deref().cloned()))
+                .map(|property| (property.value.clone(), property.getter_owned()))
         } else {
             None
         };
@@ -179,8 +220,21 @@ fn cached_get_const_slow(
             };
         }
     }
-    let key = property_key_from_constant(definition, index)?;
-    cache.borrow_mut().key = Some(key.clone());
+    if matches!(object, JsValue::Bool(_)) {
+        let prototype = JsValue::Object(realm.boolean_proto.clone());
+        return cached_get_property(realm, &prototype, &key, cache);
+    }
+    if matches!(object, JsValue::Int(_) | JsValue::Float(_)) {
+        let prototype = JsValue::Object(realm.number_proto.clone());
+        return cached_get_property(realm, &prototype, &key, cache);
+    }
+    if matches!(object, JsValue::Symbol(_)) {
+        let prototype = JsValue::Object(realm.symbol_proto.clone());
+        return cached_get_property(realm, &prototype, &key, cache);
+    }
+    if matches!(object, JsValue::Undefined | JsValue::Null) {
+        return get_value_property(realm, object, &key);
+    }
     cached_get_property(realm, object, &key, cache)
 }
 
@@ -212,9 +266,9 @@ pub(crate) fn cached_set_const(
                 && let Some(property) = data.props.get_mut(slot as usize)
             {
                 if property.is_accessor() {
-                    setter = property.set.as_deref().cloned();
+                    setter = property.setter_owned();
                 } else {
-                    if property.writable {
+                    if property.writable() {
                         property.value = value.clone();
                     }
                     return Ok(());
@@ -254,7 +308,7 @@ fn cached_set_const_slow(
             && let Some(property) = data.props.get_mut(slot as usize)
         {
             if property.is_accessor() {
-                let setter = property.set.as_deref().cloned();
+                let setter = property.setter_owned();
                 drop(entry);
                 drop(data);
                 if let Some(setter) = setter {
@@ -262,14 +316,22 @@ fn cached_set_const_slow(
                 }
                 return Ok(());
             }
-            if property.writable {
+            if property.writable() {
                 property.value = value.clone();
             }
             return Ok(());
         }
     }
-    let key = property_key_from_constant(definition, index)?;
-    cache.borrow_mut().key = Some(key.clone());
+    let key = {
+        let mut entry = cache.borrow_mut();
+        if let Some(key) = &entry.key {
+            key.clone()
+        } else {
+            let key = property_key_from_constant(definition, index)?;
+            entry.key = Some(key.clone());
+            key
+        }
+    };
     cached_set_property(realm, object, &key, value, cache)
 }
 /// Monomorphic property get. Shape checks plus a weak holder reference make
@@ -289,7 +351,7 @@ pub(crate) fn cached_get_property(
                 if data.shape.keys.get(entry.index as usize) == Some(key) {
                     data.props
                         .get(entry.index as usize)
-                        .map(|property| (property.value.clone(), property.get.as_deref().cloned()))
+                        .map(|property| (property.value.clone(), property.getter_owned()))
                 } else {
                     None
                 }
@@ -382,7 +444,7 @@ pub(crate) fn cached_set_property(
                     && let Some(property) = data.props.get_mut(index)
                 {
                     if property.is_accessor() {
-                        let setter = property.set.as_deref().cloned();
+                        let setter = property.setter_owned();
                         drop(entry);
                         drop(data);
                         if let Some(setter) = setter {
@@ -390,7 +452,7 @@ pub(crate) fn cached_set_property(
                         }
                         return Ok(());
                     }
-                    if property.writable {
+                    if property.writable() {
                         property.value = value.clone();
                     }
                     return Ok(());
@@ -512,14 +574,14 @@ pub fn set_value_property(
             }
             if let Some(slot) = data.lookup(&canonical) {
                 if data.props[slot as usize].is_accessor() {
-                    let setter = data.props[slot as usize].set.as_deref().cloned();
+                    let setter = data.props[slot as usize].setter_owned();
                     drop(data);
                     if let Some(setter) = setter {
                         call_value(realm, setter, value.clone(), &[new_value])?;
                     }
                     return Ok(());
                 }
-                if data.props[slot as usize].writable {
+                if data.props[slot as usize].writable() {
                     data.props[slot as usize].value = new_value;
                 }
                 return Ok(());
@@ -687,7 +749,7 @@ fn read_proto_holder(
                 .then(|| {
                     data.props
                         .get(index as usize)
-                        .map(|property| (property.value.clone(), property.get.as_deref().cloned()))
+                        .map(|property| (property.value.clone(), property.getter_owned()))
                 })
                 .flatten();
         }

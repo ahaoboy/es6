@@ -2,7 +2,7 @@
 //! mirroring the split used by QuickJS' `JS_AddIntrinsic*` functions
 //! (`quickjs.c`, around the `JS_NewContextRaw` initialization table).
 
-use crate::gc::{Gc, GcRefCell};
+use crate::gc::GcRefCell;
 mod array;
 mod boolean;
 mod buffer;
@@ -132,14 +132,14 @@ pub(crate) fn define_accessor(
     });
     target.borrow_mut().define(
         name,
-        Property {
-            value: JsValue::Undefined,
-            get: Some(Box::new(getter)),
-            set: setter.map(Box::new),
-            writable: false,
-            enumerable: false,
-            configurable: true,
-        },
+        Property::new(
+            JsValue::Undefined,
+            Some(getter),
+            setter,
+            false,
+            false,
+            true,
+        ),
     );
 }
 
@@ -288,7 +288,7 @@ pub(crate) fn bound_function(
         length,
         native: None,
         native_data: None,
-        data: Gc::new(GcRefCell::new(Vec::new())),
+        data: None,
         def: None,
         env: None,
         bound: Some(crate::object::BoundFunction {

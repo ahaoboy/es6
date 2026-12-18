@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -18,23 +17,21 @@ struct Binding {
 struct ScopeFrame {
     bindings: HashMap<String, Binding>,
     size: u16,
+    /// Whether this lexical frame materializes an environment layer at
+    /// runtime (PushEnv); flat scopes use PushScope and no environment.
+    env_layer: bool,
     /// Names referenced from nested functions of the owning function; a
     /// declaration whose name is present is stored in the environment.
     captured_names: Rc<HashSet<String>>,
-    /// Shared with every lexical frame of one function; set when any of
-    /// them declares a captured binding. Lexical frames are popped before
-    /// `finish` runs, so the flag outlives them and keeps `use_env` true
-    /// for a function whose only captured binding lives in a loop scope.
-    captured_any: Rc<Cell<bool>>,
 }
 
 impl ScopeFrame {
-    fn new(captured_names: Rc<HashSet<String>>, captured_any: Rc<Cell<bool>>) -> Self {
+    fn new(captured_names: Rc<HashSet<String>>) -> Self {
         Self {
             bindings: HashMap::new(),
             size: 0,
+            env_layer: false,
             captured_names,
-            captured_any,
         }
     }
 
@@ -53,9 +50,6 @@ impl ScopeFrame {
         }
         let slot = self.size;
         let captured = self.captured_names.contains(name);
-        if captured {
-            self.captured_any.set(true);
-        }
         self.bindings
             .insert(name.to_owned(), Binding { slot, captured });
         self.size += 1;
@@ -161,6 +155,9 @@ pub fn compile_function_source(
 /// `emit_op` helpers (quickjs.c:24059).
 struct Compiler<'a> {
     ast: &'a Program,
+    /// Mirrors `FunctionDef::own_env`, known from the function's nested
+    /// references before its body is compiled.
+    own_env: bool,
     code: Vec<Op>,
     positions: Vec<u32>,
     span: Span,
@@ -181,9 +178,9 @@ struct Compiler<'a> {
     simple_params: u16,
     source_name: String,
     super_allowed: bool,
-    /// A nested function was compiled that itself needs an environment; the
-    /// current function must then provide the environment chain link.
-    needs_env_link: bool,
+    /// This function must expose its closure's environment to nested
+    /// functions even though it allocates no environment frame itself.
+    needs_chain: bool,
     /// Label of a loop directly under a label: statement, consumed by the
     /// loop compiler so continue label resolves.
     pending_label: Option<String>,
@@ -198,15 +195,13 @@ impl<'a> Compiler<'a> {
     ) -> Self {
         Self {
             ast,
+            own_env: false,
             code: Vec::new(),
             positions: Vec::new(),
             span: Span::default(),
             constants: Vec::new(),
             prop_caches: Vec::new(),
-            local_frames: vec![ScopeFrame::new(
-                Rc::new(HashSet::new()),
-                Rc::new(Cell::new(false)),
-            )],
+            local_frames: vec![ScopeFrame::new(Rc::new(HashSet::new()))],
             captured_frames,
             used_captured: false,
             script,
@@ -219,7 +214,7 @@ impl<'a> Compiler<'a> {
             simple_params: 0,
             source_name,
             super_allowed: false,
-            needs_env_link: false,
+            needs_chain: false,
             pending_label: None,
         }
     }
@@ -236,12 +231,13 @@ impl<'a> Compiler<'a> {
         if !matches!(self.code.last(), Some(Op::Return | Op::ReturnUndefined)) {
             self.emit(Op::ReturnUndefined);
         }
-        // An environment is needed only when a binding is actually captured
-        // by a nested function, or when a nested function itself needs an
-        // environment chain link (its `use_env`).
-        let use_env = self.used_captured
-            || self.local_frames[0].captured_any.get()
-            || self.needs_env_link;
+        // An environment frame is allocated only when this function can
+        // capture bindings of its own; a function that merely reads an
+        // enclosing function's captured bindings reuses that environment.
+        // `own_env` was fixed before compiling the body so that captured
+        // reference depths stay consistent with the runtime frame layout.
+        let own_env = self.own_env;
+        let use_env = self.used_captured || own_env || self.needs_chain;
 
         FunctionDef {
             name: Rc::from(name),
@@ -255,6 +251,7 @@ impl<'a> Compiler<'a> {
                 .collect(),
             env_size: self.local_frames[0].size,
             use_env,
+            own_env,
             length,
             is_arrow,
             is_async,
@@ -435,8 +432,16 @@ impl<'a> Compiler<'a> {
         let local_len = self.local_frames.len();
         for (index, frame) in self.local_frames.iter().enumerate().rev() {
             if let Some(binding) = frame.bindings.get(name) {
+                let depth = if binding.captured {
+                    self.local_frames[index + 1..]
+                        .iter()
+                        .filter(|frame| frame.env_layer)
+                        .count()
+                } else {
+                    local_len - 1 - index
+                };
                 return Some(VarRef {
-                    depth: (local_len - 1 - index) as u16,
+                    depth: depth as u16,
                     slot: if binding.captured {
                         binding.slot | crate::bytecode::ENV_SLOT
                     } else {
@@ -445,29 +450,40 @@ impl<'a> Compiler<'a> {
                 });
             }
         }
+        let active_env_layers = self
+            .local_frames
+            .iter()
+            .filter(|frame| frame.env_layer)
+            .count();
         for (index, frame) in self.captured_frames.iter().enumerate() {
             if let Some(binding) = frame.bindings.get(name) {
                 self.used_captured = true;
                 // Ancestor bindings are only reachable through the
-                // environment chain.
+                // environment chain. `captured_frames` contains only frames
+                // that materialize runtime environment layers.
                 return Some(VarRef {
-                    depth: (local_len + index) as u16,
+                    depth: (active_env_layers + index) as u16,
                     slot: binding.slot | crate::bytecode::ENV_SLOT,
                 });
             }
         }
+        let _ = local_len;
         None
     }
 
     fn scope_frame(&self) -> ScopeFrame {
-        ScopeFrame::new(
-            self.local_frames[0].captured_names.clone(),
-            self.local_frames[0].captured_any.clone(),
-        )
+        ScopeFrame::new(self.local_frames[0].captured_names.clone())
     }
 
     fn capture_frames(&self) -> Vec<ScopeFrame> {
-        let mut frames: Vec<ScopeFrame> = self.local_frames.iter().rev().cloned().collect();
+        let mut frames: Vec<ScopeFrame> = Vec::new();
+        for frame in self.local_frames.iter().rev() {
+            // Only scopes that materialize an environment layer are visible
+            // in the runtime environment chain.
+            if frame.env_layer {
+                frames.push(frame.clone());
+            }
+        }
         frames.extend(self.captured_frames.iter().cloned());
         frames
     }
@@ -477,10 +493,14 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_script(&mut self, statements: ListId) -> Result<(), ParseError> {
-        self.local_frames[0].captured_names =
-            Rc::new(crate::compiler::helpers::nested_references(
-                self.ast, statements,
-            ));
+        let captured = crate::compiler::helpers::nested_references(self.ast, statements);
+        let frame_names = crate::compiler::helpers::script_frame_names(self.ast, statements);
+        self.own_env = captured.iter().any(|name| frame_names.contains(name));
+        self.local_frames[0].env_layer = self.own_env;
+        self.local_frames[0].captured_names = Rc::new(captured);
+        for name in collect_lexical_bindings(self.ast, statements) {
+            self.local_frames[0].declare(&name);
+        }
         let list = self.list(statements);
         // ES module imports are evaluated before the body of the module.
         for statement in list {
@@ -548,9 +568,6 @@ impl<'a> Compiler<'a> {
     ) -> Result<Rc<FunctionDef>, ParseError> {
         let function = self.function(function);
         let def = self.compile_function(function, is_constructor, super_allowed, is_declaration)?;
-        if def.use_env {
-            self.needs_env_link = true;
-        }
         Ok(def)
     }
 
@@ -561,21 +578,38 @@ impl<'a> Compiler<'a> {
         super_allowed: bool,
         is_declaration: bool,
     ) -> Result<Rc<FunctionDef>, ParseError> {
-        let mut captured_frames = self.capture_frames();
-        // The child owns its own scope frames: a captured binding in a
-        // parent frame must not turn on the child's environment.
-        for frame in &mut captured_frames {
-            frame.captured_any = Rc::new(Cell::new(false));
-        }
+        let captured_frames = self.capture_frames();
         let mut child = Compiler::new(
             self.ast,
             false,
             captured_frames,
             self.source_name.clone(),
         );
-        child.local_frames[0].captured_names = Rc::new(
-            crate::compiler::helpers::nested_references_body(self.ast, function.body),
+        let captured = crate::compiler::helpers::nested_references_body(self.ast, function.body);
+        let mut declared = crate::compiler::helpers::function_declared_names(
+            self.ast,
+            function.params,
+            function.body,
         );
+        if !is_declaration
+            && !function.is_arrow
+            && let Some(name) = function.name
+            && !self.text(name).is_empty()
+        {
+            declared.insert(self.text(name).to_owned());
+        }
+        if !function.is_arrow && function_body_uses_arguments(self.ast, function.body) {
+            declared.insert("arguments".to_owned());
+        }
+        child.own_env = captured.iter().any(|name| declared.contains(name));
+        child.local_frames[0].env_layer = child.own_env;
+        child.needs_chain = captured.iter().any(|name| {
+            child
+                .captured_frames
+                .iter()
+                .any(|frame| frame.bindings.contains_key(name))
+        });
+        child.local_frames[0].captured_names = Rc::new(captured);
         child.super_allowed = super_allowed;
         child.strict = self.strict
             || match function.body {

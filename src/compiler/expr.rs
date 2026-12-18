@@ -42,6 +42,16 @@ impl Compiler<'_> {
             ExprKind::Binary { op, left, right } => {
                 let left_kind = self.expr_kind(left);
                 let right_kind = self.expr_kind(right);
+                // `x | 0` is the common integer-coercion idiom: emit a single
+                // truncating opcode instead of pushing 0 and running the
+                // generic bitwise OR.
+                if op == BinaryOp::BitOr
+                    && matches!(right_kind, ExprKind::Literal(Literal::Number(value)) if value == 0.0 && !value.is_sign_negative())
+                {
+                    self.compile_expr(left)?;
+                    self.emit(Op::ToInt32);
+                    return Ok(());
+                }
                 if op == BinaryOp::Add
                     && let ExprKind::Ident(left_name) = left_kind
                     && let Some(left_ref) = self.resolve(self.text(left_name))

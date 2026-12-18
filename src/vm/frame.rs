@@ -102,7 +102,7 @@ impl Frame {
     /// Pooled frames arrive empty (`recycle_frame` clears them), so only the
     /// root scope has to be materialized.
     #[inline(always)]
-    pub(crate) fn begin(&mut self, use_env: bool) {
+    pub(crate) fn begin(&mut self, own_env: bool) {
         self.local_offset = 0;
         self.local_size = 0;
         let size = self.definition.env_size as usize;
@@ -126,7 +126,7 @@ impl Frame {
                     .unwrap_or(JsValue::Undefined);
             }
         }
-        if !use_env {
+        if !own_env {
             return;
         }
         if let Some(env) = &self.env {
@@ -186,6 +186,30 @@ impl Frame {
                 self.local_offset = 0;
                 self.local_size = 0;
             }
+        }
+    }
+
+    /// Index into `locals` for a flat (non-captured) slot at `depth`.
+    #[inline(always)]
+    pub(crate) fn local_index(&self, depth: u16, slot: u16) -> Option<usize> {
+        if slot & crate::bytecode::ENV_SLOT != 0 {
+            return None;
+        }
+        let (offset, size) = if depth == 0 {
+            (self.local_offset, self.local_size)
+        } else {
+            let count = self.local_frames.len();
+            let depth = depth as usize;
+            if depth >= count {
+                return None;
+            }
+            self.local_frames[count - 1 - depth]
+        };
+        let slot = slot as usize;
+        if slot < size {
+            Some(offset + slot)
+        } else {
+            None
         }
     }
 
@@ -286,8 +310,7 @@ impl Frame {
     }
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for Handler {
+impl crate::gc::Trace for Handler {
     crate::gc::custom_trace!(this, mark, tracer, {
         if let Some(env) = &this.env {
             mark(env, tracer);
@@ -295,8 +318,7 @@ unsafe impl crate::gc::Trace for Handler {
     });
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for Frame {
+impl crate::gc::Trace for Frame {
     crate::gc::custom_trace!(this, mark, tracer, {
         if let Some(env) = &this.env {
             mark(env, tracer);

@@ -72,6 +72,23 @@ pub fn empty_shape() -> Rc<Shape> {
     EMPTY_SHAPE.with(Rc::clone)
 }
 
+/// Shared initial shape of every function object (`length`, `name`).
+/// Function creation skips two generic property insertions and shape
+/// transition lookups by filling these properties directly.
+fn function_shape() -> Rc<Shape> {
+    thread_local! {
+        static FUNCTION_SHAPE: Rc<Shape> = Rc::new(Shape {
+            id: next_shape_id(),
+            keys: vec![
+                PropKey::Str(JsString::from("length")),
+                PropKey::Str(JsString::from("name")),
+            ],
+            index: OnceCell::new(),
+        });
+    }
+    FUNCTION_SHAPE.with(Rc::clone)
+}
+
 fn add_transition(parent: &Rc<Shape>, key: PropKey) -> Rc<Shape> {
     TRANSITIONS.with(|map| {
         let mut map = map.borrow_mut();
@@ -338,62 +355,160 @@ impl PropKey {
 #[derive(Clone)]
 pub struct Property {
     pub value: JsValue,
-    /// Accessors are rare, so boxing them keeps the common data property
-    /// compact (QuickJS stores them as separate `JSProperty` variants).
-    pub get: Option<Box<JsValue>>,
-    pub set: Option<Box<JsValue>>,
-    pub writable: bool,
-    pub enumerable: bool,
-    pub configurable: bool,
+    /// Accessors are rare, so one boxed pair keeps the common data property
+    /// compact (`JsValue` + pointer + flags = 32 bytes).
+    accessor: Option<Box<Accessor>>,
+    flags: u8,
 }
 
+#[derive(Clone)]
+struct Accessor {
+    get: Option<JsValue>,
+    set: Option<JsValue>,
+}
+
+const WRITABLE: u8 = 1;
+const ENUMERABLE: u8 = 2;
+const CONFIGURABLE: u8 = 4;
+
 impl Property {
-    pub fn data(value: JsValue) -> Self {
+    pub fn new(
+        value: JsValue,
+        get: Option<JsValue>,
+        set: Option<JsValue>,
+        writable: bool,
+        enumerable: bool,
+        configurable: bool,
+    ) -> Self {
+        let accessor = if get.is_some() || set.is_some() {
+            Some(Box::new(Accessor { get, set }))
+        } else {
+            None
+        };
+        let mut flags = 0;
+        if writable {
+            flags |= WRITABLE;
+        }
+        if enumerable {
+            flags |= ENUMERABLE;
+        }
+        if configurable {
+            flags |= CONFIGURABLE;
+        }
         Self {
             value,
-            get: None,
-            set: None,
-            writable: true,
-            enumerable: true,
-            configurable: true,
+            accessor,
+            flags,
         }
+    }
+
+    pub fn data(value: JsValue) -> Self {
+        Self::new(value, None, None, true, true, true)
     }
 
     pub fn hidden(value: JsValue) -> Self {
-        Self {
-            value,
-            get: None,
-            set: None,
-            writable: true,
-            enumerable: false,
-            configurable: true,
-        }
+        Self::new(value, None, None, true, false, true)
     }
 
     pub fn read_only(value: JsValue) -> Self {
-        Self {
-            value,
-            get: None,
-            set: None,
-            writable: false,
-            enumerable: false,
-            configurable: false,
-        }
+        Self::new(value, None, None, false, false, false)
     }
 
     pub fn accessor(get: Option<JsValue>, set: Option<JsValue>) -> Self {
         Self {
             value: JsValue::Undefined,
-            get: get.map(Box::new),
-            set: set.map(Box::new),
-            writable: false,
-            enumerable: true,
-            configurable: true,
+            accessor: Some(Box::new(Accessor { get, set })),
+            flags: ENUMERABLE | CONFIGURABLE,
         }
     }
 
+    #[inline(always)]
     pub fn is_accessor(&self) -> bool {
-        self.get.is_some() || self.set.is_some()
+        self.accessor
+            .as_ref()
+            .is_some_and(|accessor| accessor.get.is_some() || accessor.set.is_some())
+    }
+
+    #[inline(always)]
+    pub fn getter(&self) -> Option<&JsValue> {
+        self.accessor.as_ref().and_then(|accessor| accessor.get.as_ref())
+    }
+
+    #[inline(always)]
+    pub fn getter_owned(&self) -> Option<JsValue> {
+        self.getter().cloned()
+    }
+
+    #[inline(always)]
+    pub fn setter(&self) -> Option<&JsValue> {
+        self.accessor.as_ref().and_then(|accessor| accessor.set.as_ref())
+    }
+
+    #[inline(always)]
+    pub fn setter_owned(&self) -> Option<JsValue> {
+        self.setter().cloned()
+    }
+
+    #[inline(always)]
+    pub fn writable(&self) -> bool {
+        self.flags & WRITABLE != 0
+    }
+
+    #[inline(always)]
+    pub fn enumerable(&self) -> bool {
+        self.flags & ENUMERABLE != 0
+    }
+
+    #[inline(always)]
+    pub fn configurable(&self) -> bool {
+        self.flags & CONFIGURABLE != 0
+    }
+
+    #[inline]
+    pub fn set_writable(&mut self, value: bool) {
+        if value {
+            self.flags |= WRITABLE;
+        } else {
+            self.flags &= !WRITABLE;
+        }
+    }
+
+    #[inline]
+    pub fn set_enumerable(&mut self, value: bool) {
+        if value {
+            self.flags |= ENUMERABLE;
+        } else {
+            self.flags &= !ENUMERABLE;
+        }
+    }
+
+    #[inline]
+    pub fn set_configurable(&mut self, value: bool) {
+        if value {
+            self.flags |= CONFIGURABLE;
+        } else {
+            self.flags &= !CONFIGURABLE;
+        }
+    }
+
+    #[inline]
+    pub fn set_getter(&mut self, get: Option<JsValue>) {
+        match &mut self.accessor {
+            Some(accessor) => accessor.get = get,
+            None => {
+                self.accessor = Some(Box::new(Accessor { get, set: None }));
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_setter(&mut self, set: Option<JsValue>) {
+        match &mut self.accessor {
+            Some(accessor) => accessor.set = set,
+            None => {
+                self.accessor = Some(Box::new(Accessor { get: None, set }));
+            }
+        }
     }
 }
 
@@ -461,18 +576,41 @@ impl ObjectData {
     }
 
     pub fn array(prototype: Option<ObjRef>, items: Vec<JsValue>) -> Self {
+        Self::array_slots(
+            prototype,
+            items.into_iter().map(Some).collect(),
+        )
+    }
+
+    pub fn array_slots(prototype: Option<ObjRef>, items: Vec<Option<JsValue>>) -> Self {
         let length = items.len();
         Self {
             props: Vec::new(),
             weak_refs: WeakRefList::default(),
             prototype,
-            kind: ObjectKind::Array(ArrayData {
-                items: items.into_iter().map(Some).collect(),
-                length,
-            }),
+            kind: ObjectKind::Array(ArrayData { items, length }),
             extensible: true,
             class_name: "Array",
             shape: empty_shape(),
+            is_prototype: false,
+        }
+    }
+
+    /// Build an ordinary object directly from an object-literal template,
+    /// skipping the empty-object initialization and the mutable borrow.
+    pub fn from_literal(
+        prototype: Option<ObjRef>,
+        shape: Rc<Shape>,
+        props: Vec<Property>,
+    ) -> Self {
+        Self {
+            shape,
+            props,
+            weak_refs: WeakRefList::default(),
+            prototype,
+            kind: ObjectKind::Ordinary,
+            extensible: true,
+            class_name: "Object",
             is_prototype: false,
         }
     }
@@ -481,17 +619,34 @@ impl ObjectData {
         Self::array(None, items)
     }
 
-    pub fn new_function(function: Rc<JsFunction>) -> Self {
+    pub fn new_function(function: Rc<JsFunction>, prototype: Option<ObjRef>) -> Self {
+        let length = Property::new(
+            JsValue::number(function.length as f64),
+            None,
+            None,
+            false,
+            false,
+            true,
+        );
+        let name = Property::new(
+            match &function.def {
+                Some(def) => JsValue::String(def.name_atom()),
+                None => JsValue::string(function.name.as_ref()),
+            },
+            None,
+            None,
+            false,
+            false,
+            true,
+        );
         Self {
-            // `length` and `name` are defined right after construction; size
-            // the map once instead of growing it per insert.
-            props: Vec::new(),
+            props: vec![length, name],
             weak_refs: WeakRefList::default(),
-            prototype: None,
+            prototype,
             kind: ObjectKind::Function(function),
             extensible: true,
             class_name: "Function",
-            shape: empty_shape(),
+            shape: function_shape(),
             is_prototype: false,
         }
     }
@@ -740,10 +895,10 @@ impl ObjectData {
         if let Some(slot) = self.shape.slot(&key) {
             let property = &mut self.props[slot as usize];
             if get.is_some() {
-                property.get = get.map(Box::new);
+                property.set_getter(get);
             }
             if set.is_some() {
-                property.set = set.map(Box::new);
+                property.set_setter(set);
             }
             if self.is_prototype {
                 PROTOTYPE_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -751,7 +906,7 @@ impl ObjectData {
             return;
         }
         let mut property = Property::accessor(get, set);
-        property.enumerable = enumerable;
+        property.set_enumerable(enumerable);
         self.define(key, property);
     }
 
@@ -910,7 +1065,7 @@ impl ObjectData {
         })
     }
 
-    fn get_array_value(&self, key: &PropKey) -> Option<JsValue> {
+    pub(crate) fn get_array_value(&self, key: &PropKey) -> Option<JsValue> {
         match &self.kind {
             ObjectKind::Array(data) => {
                 if matches!(key, PropKey::Str(text) if text.as_ref() == "length") {
@@ -970,14 +1125,14 @@ impl ObjectData {
         if let Some(property) = self.property(key) {
             if property.is_accessor() {
                 return ResolvedProperty::Accessor {
-                    get: property.get.as_deref().cloned(),
-                    set: property.set.as_deref().cloned(),
+                    get: property.getter_owned(),
+                    set: property.setter_owned(),
                     own: true,
                 };
             }
             return ResolvedProperty::Data {
                 value: property.value.clone(),
-                writable: property.writable,
+                writable: property.writable(),
                 own: true,
             };
         }
@@ -1016,21 +1171,21 @@ pub use data::*;
 pub use weak::{WeakRefList, WeakTable};
 pub use wrappers::*;
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for Property {
+impl crate::gc::Trace for Property {
     crate::gc::custom_trace!(this, mark, tracer, {
         mark(&this.value, tracer);
-        if let Some(get) = &this.get {
-            mark(&**get, tracer);
-        }
-        if let Some(set) = &this.set {
-            mark(&**set, tracer);
+        if let Some(accessor) = &this.accessor {
+            if let Some(get) = &accessor.get {
+                mark(get, tracer);
+            }
+            if let Some(set) = &accessor.set {
+                mark(set, tracer);
+            }
         }
     });
 }
 
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for ObjectData {
+impl crate::gc::Trace for ObjectData {
     crate::gc::custom_trace!(this, mark, tracer, {
         for property in &this.props {
             mark(property, tracer);

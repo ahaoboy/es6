@@ -204,9 +204,9 @@ struct Heap {
     temp: List,
     /// `gc_zero_ref_count_list` while reference counts are being released.
     zero: Cell<Vec<Raw>>,
-    /// Allocations whose contents were dropped and that wait for the
-    /// cycle collector to finish before their memory is released.
-    dead: Cell<Vec<Raw>>,
+    /// Recycled fixed-size object allocations and small environment frames.
+    free_objects: UnsafeCell<Vec<Raw>>,
+    free_envs: [UnsafeCell<Vec<Raw>>; 8],
     bytes: Cell<usize>,
     peak: Cell<usize>,
     threshold: Cell<usize>,
@@ -225,7 +225,17 @@ impl Heap {
             objects: List::new(),
             temp: List::new(),
             zero: Cell::new(Vec::new()),
-            dead: Cell::new(Vec::new()),
+            free_objects: UnsafeCell::new(Vec::new()),
+            free_envs: [
+                const { UnsafeCell::new(Vec::new()) },
+                const { UnsafeCell::new(Vec::new()) },
+                const { UnsafeCell::new(Vec::new()) },
+                const { UnsafeCell::new(Vec::new()) },
+                const { UnsafeCell::new(Vec::new()) },
+                const { UnsafeCell::new(Vec::new()) },
+                const { UnsafeCell::new(Vec::new()) },
+                const { UnsafeCell::new(Vec::new()) },
+            ],
             bytes: Cell::new(0),
             peak: Cell::new(0),
             threshold: Cell::new(INITIAL_THRESHOLD),
@@ -239,12 +249,68 @@ impl Heap {
 
     #[inline(always)]
     unsafe fn init(heap: *mut Heap) {
-
-
         if (*heap).objects.next.get().is_null() {
             (*heap).objects.init();
             (*heap).temp.init();
         }
+    }
+}
+
+impl Drop for Heap {
+    fn drop(&mut self) {
+        let object_layout = Layout::new::<GcBox<GcRefCell<ObjectData>>>();
+        for item in self.free_objects.get_mut().drain(..) {
+            unsafe { dealloc(item as *mut u8, object_layout) };
+        }
+        for (index, bucket) in self.free_envs.iter_mut().enumerate() {
+            let layout = env_layout(index + 1);
+            for item in bucket.get_mut().drain(..) {
+                unsafe { dealloc(item as *mut u8, layout) };
+            }
+        }
+    }
+}
+
+const MAX_POOLED_OBJECTS: usize = 1 << 15;
+const MAX_POOLED_ENVS: usize = 1 << 14;
+
+#[inline(always)]
+unsafe fn pop_free_object(heap: *mut Heap) -> Option<Raw> {
+    let free = &mut *(*heap).free_objects.get();
+    free.pop()
+}
+
+#[inline(always)]
+unsafe fn recycle_object(heap: *mut Heap, item: Raw) {
+    let free = &mut *(*heap).free_objects.get();
+    if free.len() < MAX_POOLED_OBJECTS {
+        free.push(item);
+    } else {
+        let layout = Layout::new::<GcBox<GcRefCell<ObjectData>>>();
+        dealloc(item as *mut u8, layout);
+    }
+}
+
+#[inline(always)]
+unsafe fn pop_free_env(heap: *mut Heap, len: usize) -> Option<Raw> {
+    if len > 8 {
+        return None;
+    }
+    let free = &mut *(*heap).free_envs[len - 1].get();
+    free.pop()
+}
+
+#[inline(always)]
+unsafe fn recycle_env(heap: *mut Heap, item: Raw, len: usize) {
+    if len > 8 {
+        dealloc(item as *mut u8, env_layout(len));
+        return;
+    }
+    let free = &mut *(*heap).free_envs[len - 1].get();
+    if free.len() < MAX_POOLED_ENVS {
+        free.push(item);
+    } else {
+        dealloc(item as *mut u8, env_layout(len));
     }
 }
 
@@ -291,13 +357,20 @@ unsafe fn drop_content(item: Raw) {
     }
 }
 
-unsafe fn dealloc_box(heap: *mut Heap, item: Raw) {
-    let layout = layout_of(item);
+unsafe fn dealloc_box(heap: *mut Heap, item: Raw, layout: Layout) {
     (*heap).bytes.set((*heap).bytes.get() - layout.size());
-    let kind = (*item).kind.get() as usize;
-    let live = (*heap).live[kind].get();
-    (*heap).live[kind].set(live.saturating_sub(1));
-    dealloc(item as *mut u8, layout);
+    let kind = (*item).kind.get();
+    let live = (*heap).live[kind as usize].get();
+    (*heap).live[kind as usize].set(live.saturating_sub(1));
+    match kind {
+        KIND_OBJECT => recycle_object(heap, item),
+        KIND_ENV => {
+            let base = size_of::<GcBox<Env>>();
+            let slots = (layout.size() - base) / size_of::<JsValue>() + 1;
+            recycle_env(heap, item, slots);
+        }
+        _ => dealloc(item as *mut u8, layout),
+    }
 }
 
 #[inline(always)]
@@ -350,8 +423,9 @@ unsafe fn free_zero_refcount(heap: *mut Heap, first: Raw) {
         };
         (*heap).zero.set(queue);
         List::unlink(item);
+        let layout = layout_of(item);
         drop_content(item);
-        dealloc_box(heap, item);
+        dealloc_box(heap, item, layout);
     }
     (*heap).phase.set(Phase::None);
 }
@@ -395,15 +469,19 @@ impl Tracer<'_> {
     }
 }
 
+/// Trace one GC-visible child.
+#[inline]
+pub(crate) fn trace_child<T: Trace + ?Sized>(value: &T, tracer: &mut Tracer) {
+    value.trace(tracer);
+}
+
 /// A type that owns references into the GC heap.
 ///
-/// # Safety
-///
-/// `trace` must visit every `Gc` reachable from `self` exactly once; a
-/// missing reference lets the collector free a live cycle, and a duplicated
-/// one corrupts the reference counts.
-pub unsafe trait Trace {
-    unsafe fn trace(&self, tracer: &mut Tracer);
+/// Implementations must visit every `Gc` reachable from `self` exactly once.
+/// The closed allocation kinds are checked through the unsafe [`GcType`]
+/// contract, so safe code cannot introduce an untraced node into the heap.
+pub trait Trace {
+    fn trace(&self, tracer: &mut Tracer);
 }
 
 pub use crate::{custom_trace, empty_trace};
@@ -413,7 +491,7 @@ pub use crate::{custom_trace, empty_trace};
 macro_rules! empty_trace {
     () => {
         #[inline]
-        unsafe fn trace(&self, _tracer: &mut $crate::gc::Tracer) {}
+        fn trace(&self, _tracer: &mut $crate::gc::Tracer) {}
     };
 }
 
@@ -423,14 +501,13 @@ macro_rules! empty_trace {
 macro_rules! custom_trace {
     ($this:ident, $marker:ident, $tracer:ident, $body:expr) => {
         #[inline]
-        unsafe fn trace(&self, tracer: &mut $crate::gc::Tracer) {
+        fn trace(&self, tracer: &mut $crate::gc::Tracer) {
             #[inline(always)]
             fn $marker<T: $crate::gc::Trace + ?Sized>(
                 it: &T,
                 tracer: &mut $crate::gc::Tracer,
             ) {
-                // SAFETY: the caller upholds the `Trace` contract.
-                unsafe { <T as $crate::gc::Trace>::trace(it, tracer) }
+                <T as $crate::gc::Trace>::trace(it, tracer);
             }
             let $this = self;
             let $tracer = tracer;
@@ -467,18 +544,32 @@ pub struct Gc<T: 'static> {
 }
 
 impl<T: GcType> Gc<T> {
-    /// Allocate `value` with one reference.
+    #[inline]
     pub fn new(value: T) -> Self {
         let layout = Layout::new::<GcBox<T>>();
         unsafe {
             // SAFETY: `layout` has a non-zero size.
-            let item = alloc(layout) as Raw;
-            if item.is_null() {
-                handle_alloc_error(layout);
-            }
+            let heap = heap();
+            let item = if T::KIND == KIND_OBJECT {
+                match pop_free_object(heap) {
+                    Some(item) => item,
+                    None => {
+                        let item = alloc(layout) as Raw;
+                        if item.is_null() {
+                            handle_alloc_error(layout);
+                        }
+                        item
+                    }
+                }
+            } else {
+                let item = alloc(layout) as Raw;
+                if item.is_null() {
+                    handle_alloc_error(layout);
+                }
+                item
+            };
             ptr::write(item, GcHeader::new(T::KIND));
             ptr::write(item.add(1) as *mut T, value);
-            let heap = heap();
             (*heap).objects.push_back(item);
             (*heap).bytes.set((*heap).bytes.get() + layout.size());
             let kind = T::KIND as usize;
@@ -498,10 +589,17 @@ impl Gc<Env> {
         let layout = env_layout(len);
         unsafe {
             // SAFETY: `layout` has a non-zero size.
-            let item = alloc(layout) as Raw;
-            if item.is_null() {
-                handle_alloc_error(layout);
-            }
+            let heap = heap();
+            let item = match pop_free_env(heap, len) {
+                Some(item) => item,
+                None => {
+                    let item = alloc(layout) as Raw;
+                    if item.is_null() {
+                        handle_alloc_error(layout);
+                    }
+                    item
+                }
+            };
             ptr::write(item, GcHeader::new(KIND_ENV));
             let value = item.add(1) as *mut Env;
             ptr::write(
@@ -516,7 +614,6 @@ impl Gc<Env> {
             for index in 1..len {
                 ptr::write(slots.add(index - 1), JsValue::Undefined);
             }
-            let heap = heap();
             (*heap).objects.push_back(item);
             (*heap).bytes.set((*heap).bytes.get() + layout.size());
             (*heap).live[KIND_ENV as usize].set((*heap).live[KIND_ENV as usize].get() + 1);
@@ -539,18 +636,6 @@ impl<T: 'static> Gc<T> {
 
     #[inline(always)]
     fn header(&self) -> Raw {
-        self.ptr.as_ptr()
-    }
-
-    /// Raw pointer to the payload.
-    #[inline(always)]
-    pub(crate) fn value_ptr(&self) -> *mut T {
-        unsafe { self.ptr.as_ptr().add(1) as *mut T }
-    }
-
-    /// The header address, which identifies the allocation.
-    #[inline(always)]
-    pub(crate) fn header_ptr(&self) -> Raw {
         self.ptr.as_ptr()
     }
 
@@ -605,9 +690,9 @@ impl<T: 'static> Drop for Gc<T> {
     }
 }
 
-unsafe impl<T: 'static> Trace for Gc<T> {
+impl<T: 'static> Trace for Gc<T> {
     #[inline(always)]
-    unsafe fn trace(&self, tracer: &mut Tracer) {
+    fn trace(&self, tracer: &mut Tracer) {
         tracer.visit(self.header());
     }
 }
@@ -732,40 +817,28 @@ unsafe fn run_cycle_collector(heap: *mut Heap) {
             visit: &mut |child| unsafe { incref_child(child) },
         });
     }
-    let mut dead = (*heap).dead.take();
+    let mut dead: Vec<(Raw, Layout)> = Vec::new();
     for item in (*heap).temp.iter() {
         mark_children(item, &mut Tracer {
             visit: &mut |child| unsafe { incref_dying_child(child) },
         });
-        dead.push(item);
+        dead.push((item, layout_of(item)));
     }
 
     // Pass 3: free the cycles. References released by dying objects are
     // already subtracted, and their memory stays valid until every payload
     // has been dropped, because other dying objects still point at them.
     (*heap).phase.set(Phase::RemoveCycles);
-    for item in dead.drain(..) {
+    let mut released: Vec<(Raw, Layout)> = Vec::with_capacity(dead.len());
+    for (item, layout) in dead {
         List::unlink(item);
         drop_content(item);
-        push_dead(heap, item);
+        released.push((item, layout));
     }
     (*heap).phase.set(Phase::None);
-    loop {
-        let mut pending = (*heap).dead.take();
-        let Some(item) = pending.pop() else {
-            (*heap).dead.set(pending);
-            break;
-        };
-        (*heap).dead.set(pending);
-        dealloc_box(heap, item);
+    for (item, layout) in released {
+        dealloc_box(heap, item, layout);
     }
-}
-
-#[inline(always)]
-unsafe fn push_dead(heap: *mut Heap, item: Raw) {
-    let mut dead = (*heap).dead.take();
-    dead.push(item);
-    (*heap).dead.set(dead);
 }
 
 /// Heap statistics, the subset of `JSMemoryUsage` that concerns the
@@ -851,13 +924,6 @@ impl<T> GcRefCell<T> {
 }
 
 impl<T: ?Sized> GcRefCell<T> {
-    /// Raw pointer to the contents, for field-level access through a `Cell`
-    /// that does not need a borrow.
-    #[inline(always)]
-    pub(crate) fn get_ptr(&self) -> *mut T {
-        self.value.get()
-    }
-
     #[inline(always)]
     fn is_writing(&self) -> bool {
         self.borrow.get() == WRITING
@@ -887,12 +953,10 @@ impl<T: ?Sized> GcRefCell<T> {
     #[inline(always)]
     pub fn try_borrow(&self) -> Result<GcRef<'_, T>, BorrowError> {
         let borrow = self.borrow.get();
-        if borrow == WRITING {
+        if borrow >= WRITING - 1 {
             return Err(BorrowError);
         }
-        if borrow + 1 != WRITING {
-            self.borrow.set(borrow + 1);
-        }
+        self.borrow.set(borrow + 1);
         // SAFETY: the cell is not mutably borrowed.
         Ok(unsafe {
             GcRef {
@@ -925,9 +989,9 @@ impl<T: ?Sized> GcRefCell<T> {
     }
 }
 
-unsafe impl<T: Trace + ?Sized> Trace for GcRefCell<T> {
+impl<T: Trace + ?Sized> Trace for GcRefCell<T> {
     #[inline]
-    unsafe fn trace(&self, tracer: &mut Tracer) {
+    fn trace(&self, tracer: &mut Tracer) {
         debug_assert!(
             !self.is_writing(),
             "a collection observed a mutably borrowed cell"
@@ -1026,36 +1090,36 @@ impl<T: Default> Default for GcRefCell<T> {
 // Tracing of the standard containers the object model is built from.
 
 
-unsafe impl<T: Trace> Trace for Option<T> {
+impl<T: Trace> Trace for Option<T> {
     #[inline]
-    unsafe fn trace(&self, tracer: &mut Tracer) {
+    fn trace(&self, tracer: &mut Tracer) {
         if let Some(value) = self {
-            unsafe { value.trace(tracer) }
+            value.trace(tracer);
         }
     }
 }
 
-unsafe impl<T: Trace> Trace for Box<T> {
+impl<T: Trace> Trace for Box<T> {
     #[inline]
-    unsafe fn trace(&self, tracer: &mut Tracer) {
-        unsafe { (**self).trace(tracer) }
+    fn trace(&self, tracer: &mut Tracer) {
+        (**self).trace(tracer);
     }
 }
 
-unsafe impl<T: Trace> Trace for Vec<T> {
+impl<T: Trace> Trace for Vec<T> {
     #[inline]
-    unsafe fn trace(&self, tracer: &mut Tracer) {
+    fn trace(&self, tracer: &mut Tracer) {
         for value in self {
-            unsafe { value.trace(tracer) }
+            value.trace(tracer);
         }
     }
 }
 
-unsafe impl<T: Trace> Trace for [T] {
+impl<T: Trace> Trace for [T] {
     #[inline]
-    unsafe fn trace(&self, tracer: &mut Tracer) {
+    fn trace(&self, tracer: &mut Tracer) {
         for value in self {
-            unsafe { value.trace(tracer) }
+            value.trace(tracer);
         }
     }
 }
@@ -1063,7 +1127,7 @@ unsafe impl<T: Trace> Trace for [T] {
 macro_rules! empty_trace_primitives {
     ($($ty:ty),* $(,)?) => {
         $(
-            unsafe impl Trace for $ty {
+            impl Trace for $ty {
                 empty_trace!();
             }
         )*

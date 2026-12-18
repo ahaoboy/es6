@@ -1,4 +1,4 @@
-use crate::gc::{Gc, GcRefCell};
+use crate::gc::GcRefCell;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
@@ -434,12 +434,12 @@ impl Realm {
         arguments: Vec<JsValue>,
     ) -> ObjRef {
         let mut data = ObjectData::ordinary(Some(self.generator_proto.clone()));
-        data.kind = ObjectKind::Generator(crate::object::GeneratorData {
+        data.kind = ObjectKind::Generator(Box::new(crate::object::GeneratorData {
             function: Rc::try_unwrap(function).unwrap_or_else(|shared| (*shared).clone()),
             this,
             arguments,
             state: crate::object::GeneratorState::SuspendedStart,
-        });
+        }));
         data.class_name = "Generator";
         allocate(data)
     }
@@ -469,7 +469,7 @@ impl Realm {
             length,
             native: None,
             native_data: Some(Rc::new(function)),
-            data,
+            data: Some(data),
             def: None,
             env: None,
             bound: None,
@@ -482,37 +482,10 @@ impl Realm {
     }
 
     pub fn function_object(&self, function: Rc<JsFunction>) -> ObjRef {
-        let object = allocate(ObjectData::new_function(function.clone()));
-        {
-            let mut data = object.borrow_mut();
-            data.prototype = Some(self.function_proto.clone());
-            data.define(
-                "length",
-                crate::object::Property {
-                    value: JsValue::number(function.length as f64),
-                    get: None,
-                    set: None,
-                    writable: false,
-                    enumerable: false,
-                    configurable: true,
-                },
-            );
-            data.define(
-                "name",
-                crate::object::Property {
-                    value: match &function.def {
-                        Some(def) => JsValue::String(def.name_atom()),
-                        None => JsValue::string(function.name.to_string()),
-                    },
-                    get: None,
-                    set: None,
-                    writable: false,
-                    enumerable: false,
-                    configurable: true,
-                },
-            );
-        }
-        object
+        allocate(ObjectData::new_function(
+            function,
+            Some(self.function_proto.clone()),
+        ))
     }
 
     pub fn make_js_function(
@@ -576,7 +549,7 @@ impl Realm {
             length,
             native: None,
             native_data: None,
-            data: Gc::new(GcRefCell::new(Vec::new())),
+            data: None,
             def: Some(def),
             env: Some(env),
             bound: None,
@@ -605,14 +578,14 @@ impl Realm {
         *function.prototype.borrow_mut() = Some(prototype.clone());
         object.borrow_mut().define(
             "prototype",
-            crate::object::Property {
-                value: JsValue::Object(prototype.clone()),
-                get: None,
-                set: None,
-                writable: true,
-                enumerable: false,
-                configurable: true,
-            },
+            crate::object::Property::new(
+                JsValue::Object(prototype.clone()),
+                None,
+                None,
+                true,
+                false,
+                true,
+            ),
         );
         JsValue::Object(prototype)
     }

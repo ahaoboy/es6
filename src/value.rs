@@ -257,7 +257,9 @@ impl JsValue {
     }
 
     pub fn from_function(function: Rc<crate::object::JsFunction>) -> Self {
-        Self::Object(Gc::new(GcRefCell::new(ObjectData::new_function(function))))
+        Self::Object(Gc::new(GcRefCell::new(ObjectData::new_function(
+            function, None,
+        ))))
     }
 
     pub fn from_compiled(def: Rc<FunctionDef>, env: EnvRef) -> Self {
@@ -266,7 +268,7 @@ impl JsValue {
             length: def.length,
             native: None,
             native_data: None,
-            data: Gc::new(GcRefCell::new(Vec::new())),
+            data: None,
             def: Some(def),
             env: Some(env),
             bound: None,
@@ -345,6 +347,7 @@ impl IntoJs for Function {
     fn into_js(self) -> JsValue {
         JsValue::Object(Gc::new(GcRefCell::new(ObjectData::new_function(
             self.to_ref(),
+            None,
         ))))
     }
 }
@@ -411,21 +414,19 @@ impl FromJs for Function {
     }
 }
 
-unsafe impl Trace for Env {
+impl Trace for Env {
     #[inline]
-    unsafe fn trace(&self, tracer: &mut Tracer) {
-        unsafe {
-            self.parent.trace(tracer);
-            self.slots().trace(tracer);
-        }
+    fn trace(&self, tracer: &mut Tracer) {
+        self.parent.trace(tracer);
+        self.slots().trace(tracer);
     }
 }
 
-unsafe impl Trace for JsValue {
+impl Trace for JsValue {
     #[inline(always)]
-    unsafe fn trace(&self, tracer: &mut Tracer) {
+    fn trace(&self, tracer: &mut Tracer) {
         if let JsValue::Object(object) = self {
-            unsafe { object.trace(tracer) }
+            object.trace(tracer);
         }
     }
 }

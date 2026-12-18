@@ -149,12 +149,17 @@ fn start_frame(
     arguments: Vec<JsValue>,
 ) -> JsResult<Box<Frame>> {
     let use_env = definition.use_env;
+    let own_env = definition.own_env;
 
     let mut frame = super::take_frame(realm).unwrap_or_else(Frame::new);
     frame.definition = definition.clone();
     frame.env = if use_env {
         let parent = function.env.clone().unwrap_or_else(|| Env::new(0, None));
-        Some(Env::new(definition.env_size as usize, Some(parent)))
+        if own_env {
+            Some(Env::new(definition.env_size as usize, Some(parent)))
+        } else {
+            Some(parent)
+        }
     } else {
         None
     };
@@ -165,7 +170,7 @@ fn start_frame(
     frame.arguments = arguments.into_iter().collect();
     frame.pc = 0;
     frame.completion = None;
-    frame.begin(use_env);
+    frame.begin(own_env);
     Ok(frame)
 }
 

@@ -18,7 +18,7 @@ impl ObjectData {
         }
         if let Some(property) = self.property(key) {
             if property.is_accessor() {
-                return match property.get.as_deref() {
+                return match property.getter() {
                     Some(getter) => {
                         crate::vm::call_value(realm, getter.clone(), receiver.clone(), &[])
                     }
@@ -46,7 +46,7 @@ impl ObjectData {
         if let Some(slot) = self.lookup(&key) {
             let property = &self.props[slot as usize];
             if property.is_accessor() {
-                let setter = property.set.as_deref().cloned();
+                let setter = property.setter_owned();
                 return match setter {
                     Some(setter) => {
                         crate::vm::call_value(realm, setter, receiver.clone(), &[value])?;
@@ -55,7 +55,7 @@ impl ObjectData {
                     None => Ok(()),
                 };
             }
-            if !property.writable {
+            if !property.writable() {
                 return Ok(());
             }
             self.props[slot as usize].value = value;
@@ -67,7 +67,7 @@ impl ObjectData {
                 let cursor = proto.borrow();
                 if let Some(property) = cursor.property(&key) {
                     if property.is_accessor() {
-                        return match property.set.as_deref() {
+                        return match property.setter() {
                             Some(setter) => {
                                 crate::vm::call_value(
                                     realm,
@@ -80,7 +80,7 @@ impl ObjectData {
                             None => Ok(()),
                         };
                     }
-                    if !property.writable {
+                    if !property.writable() {
                         return Ok(());
                     }
                     break;
@@ -199,7 +199,7 @@ impl ObjectData {
         }
         match self.property(key) {
             Some(property) => {
-                if !property.configurable {
+                if !property.configurable() {
                     return false;
                 }
                 self.remove(key);
@@ -260,7 +260,7 @@ impl ObjectData {
             _ => {}
         }
         for (key, property) in self.iter() {
-            if enumerable_only && !property.enumerable {
+            if enumerable_only && !property.enumerable() {
                 continue;
             }
             match key {

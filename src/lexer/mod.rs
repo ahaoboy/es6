@@ -35,15 +35,22 @@ impl<'a> Lexer<'a> {
     }
 
     /// Create a scanner restricted to `source[start..end]`. Used for template
-    /// expression fragments while keeping absolute source offsets.
-    pub(crate) fn with_range(source: &'a str, start: usize, end: usize) -> Self {
+    /// expression fragments while keeping absolute source offsets and the
+    /// line/column at the start of the expression.
+    pub(crate) fn with_range(
+        source: &'a str,
+        start: usize,
+        end: usize,
+        line: usize,
+        column: usize,
+    ) -> Self {
         Self {
             source,
             bytes: source.as_bytes(),
             pos: start,
             end,
-            line: 1,
-            column: 1,
+            line,
+            column,
         }
     }
 
@@ -552,11 +559,17 @@ impl<'a> Lexer<'a> {
                         end,
                     });
                     let expr_start = self.pos;
+                    let expr_line = self.line;
+                    let expr_column = self.column;
                     self.skip_template_expression()?;
                     let expr_end = self.pos.saturating_sub(1);
-                    expressions.push(Span {
-                        start: expr_start,
-                        end: expr_end,
+                    expressions.push(TemplateExpression {
+                        span: Span {
+                            start: expr_start,
+                            end: expr_end,
+                        },
+                        line: expr_line,
+                        column: expr_column,
                     });
                     chunk_start = self.pos;
                 }

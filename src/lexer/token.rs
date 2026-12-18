@@ -150,11 +150,20 @@ pub enum TokenKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct TemplateExpression {
+    /// Source range of the `${...}` expression contents.
+    pub span: Span,
+    /// 1-based line/column at the start of the expression.
+    pub line: usize,
+    pub column: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct TemplateToken {
     /// Raw contents of each template quasi.
     pub quasis: Vec<Span>,
     /// Source ranges of the `${...}` expressions.
-    pub expressions: Vec<Span>,
+    pub expressions: Vec<TemplateExpression>,
 }
 
 #[derive(Clone, Debug)]

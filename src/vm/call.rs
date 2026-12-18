@@ -60,13 +60,27 @@ pub(crate) fn call_value_owned(
         }
         if let Some(data_fn) = &function.native_data {
             let data_fn = data_fn.clone();
-            let function_data = function.data.borrow().clone();
+            let function_data = function
+                .data
+                .as_ref()
+                .map(|data| data.borrow().clone())
+                .unwrap_or_default();
             drop(data);
             return data_fn(realm, &this, &arguments, &function_data);
         }
         let definition = match &function.def {
             Some(definition) => definition.clone(),
             None => return Err(realm.type_error("Invalid function")),
+        };
+        let parent_env = if definition.use_env {
+            function.env.clone()
+        } else {
+            None
+        };
+        let lexical_this = if definition.is_arrow {
+            function.lexical_this.clone()
+        } else {
+            None
         };
         if definition.is_generator {
             // Calling a generator function creates a generator object without
@@ -86,16 +100,18 @@ pub(crate) fn call_value_owned(
                 arguments.to_vec(),
             )));
         }
-        (
-            definition,
-            function.env.clone(),
-            function.lexical_this.clone(),
-        )
+        (definition, parent_env, lexical_this)
     };
-    let env = definition.use_env.then(|| {
+    let env = if definition.own_env {
         let parent = parent_env.unwrap_or_else(|| Env::new(0, None));
-        Env::new(definition.env_size as usize, Some(parent))
-    });
+        Some(Env::new(definition.env_size as usize, Some(parent)))
+    } else if definition.use_env {
+        // Only ancestor bindings are referenced: reuse the closure's
+        // environment directly instead of allocating an empty frame.
+        Some(parent_env.unwrap_or_else(|| Env::new(0, None)))
+    } else {
+        None
+    };
     let trace = realm.trace_stack;
     if trace {
         super::error::push_call_stack(definition.name.clone());

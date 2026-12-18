@@ -146,6 +146,38 @@ pub(super) fn declaration_names(ast: &Program, statement: StmtId) -> Vec<String>
     }
 }
 
+/// Lexical bindings (`let`, `const`, `class`) introduced directly by a
+/// top-level script. Unlike `var`/function declarations these are not
+/// properties of the global object, so the script frame owns their slots.
+pub(super) fn collect_lexical_bindings(ast: &Program, statements: ListId) -> Vec<String> {
+    let mut names = Vec::new();
+    for statement in ast.list(statements) {
+        collect_lexical_bindings_stmt(ast, *statement, &mut names);
+    }
+    names
+}
+
+fn collect_lexical_bindings_stmt(ast: &Program, statement: StmtId, names: &mut Vec<String>) {
+    match ast.stmt_kind(statement) {
+        StmtKind::Export(export) => {
+            if let ExportKind::Declaration(declaration) = export.kind {
+                collect_lexical_bindings_stmt(ast, declaration, names);
+            }
+        }
+        StmtKind::Var(declaration) if declaration.kind != VarKind::Var => {
+            for declarator in ast.list(declaration.declarations) {
+                collect_pattern_names(ast, ast.var_declarator(*declarator).pattern, names);
+            }
+        }
+        StmtKind::Class(class) => {
+            if let Some(name) = ast.class(class).name {
+                names.push(ast.str(name).to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn collect_direct_bindings(ast: &Program, statements: ListId) -> Vec<String> {
     let mut names = Vec::new();
     for statement in ast.list(statements) {
@@ -627,325 +659,845 @@ pub(super) fn format_number(value: f64) -> String {
 ///
 /// These are exactly the bindings of the enclosing function that must live in
 /// its environment (QuickJS marks them `is_captured` in `resolve_variables`,
-/// quickjs.c:35111). The scan over-approximates shadowing in the safe
-/// direction: a binding placed in the environment still behaves correctly,
-/// only the flat fast path is lost.
+/// quickjs.c:35111). The scan tracks scopes inside nested functions so that
+/// references to their own parameters, locals and block bindings do not
+/// produce false captures; unresolved names (globals or outer-scope bindings)
+/// are kept conservatively.
 pub(super) fn nested_references(ast: &Program, statements: ListId) -> HashSet<String> {
-    let mut names = HashSet::new();
-    scan_refs_statements(ast, statements, false, &mut names);
-    names
+    let mut scanner = RefScanner {
+        ast,
+        names: HashSet::new(),
+        scopes: Vec::new(),
+        depth: 0,
+    };
+    scanner.visit_block_list(statements);
+    scanner.names
 }
 
 pub(super) fn nested_references_body(ast: &Program, body: FunctionBody) -> HashSet<String> {
-    let mut names = HashSet::new();
+    let mut scanner = RefScanner {
+        ast,
+        names: HashSet::new(),
+        scopes: Vec::new(),
+        depth: 0,
+    };
     match body {
-        FunctionBody::Block(statements) => scan_refs_statements(ast, statements, false, &mut names),
-        FunctionBody::Expr(expression) => scan_refs_expression(ast, expression, false, &mut names),
+        FunctionBody::Block(statements) => scanner.visit_block_list(statements),
+        FunctionBody::Expr(expression) => scanner.visit_expr(expression),
     }
-    names
+    scanner.names
 }
 
-fn scan_refs_statements(ast: &Program, statements: ListId, nested: bool, names: &mut HashSet<String>) {
-    for statement in ast.list(statements) {
-        scan_refs_statement(ast, *statement, nested, names);
-    }
+struct RefScanner<'a> {
+    ast: &'a Program,
+    names: HashSet<String>,
+    /// Lexical scopes inside nested functions/classes. The enclosing
+    /// function's own scopes are intentionally absent: a reference resolving
+    /// there is exactly what we want to capture.
+    scopes: Vec<HashSet<String>>,
+    /// Zero while scanning the enclosing function directly; positive inside
+    /// nested functions, class bodies and field initializers.
+    depth: usize,
 }
 
-fn scan_refs_statement(ast: &Program, statement: StmtId, nested: bool, names: &mut HashSet<String>) {
-    match ast.stmt_kind(statement) {
-        StmtKind::Empty
-        | StmtKind::Break(_)
-        | StmtKind::Continue(_)
-        | StmtKind::Debugger
-        | StmtKind::Import(_) => {}
-        StmtKind::Expr(expression) | StmtKind::Throw(expression) => {
-            scan_refs_expression(ast, expression, nested, names);
-        }
-        StmtKind::Return(expression) => {
-            if let Some(expression) = expression {
-                scan_refs_expression(ast, expression, nested, names);
+impl RefScanner<'_> {
+    #[inline]
+    fn is_bound(&self, name: &str) -> bool {
+        self.scopes.iter().rev().any(|scope| scope.contains(name))
+    }
+
+    fn record_name(&mut self, name: StrId) {
+        if self.depth > 0 {
+            let name = self.ast.str(name);
+            if !self.is_bound(name) {
+                self.names.insert(name.to_owned());
             }
         }
-        StmtKind::Block(statements) => scan_refs_statements(ast, statements, nested, names),
-        StmtKind::Var(declaration) => scan_refs_declaration(ast, declaration, nested, names),
-        StmtKind::Function(function) => scan_refs_function(ast, function, names),
-        StmtKind::Class(class) => scan_refs_class(ast, class, names),
-        StmtKind::Export(export) => match export.kind {
-            ExportKind::Default(expression) => scan_refs_expression(ast, expression, nested, names),
-            ExportKind::Declaration(statement) => scan_refs_statement(ast, statement, nested, names),
-            ExportKind::Named(_) | ExportKind::All { .. } => {}
-        },
-        StmtKind::If {
-            test,
-            consequent,
-            alternate,
-        } => {
-            scan_refs_expression(ast, test, nested, names);
-            scan_refs_statement(ast, consequent, nested, names);
-            if let Some(alternate) = alternate {
-                scan_refs_statement(ast, alternate, nested, names);
+    }
+
+    fn push_scope(&mut self, scope: HashSet<String>) {
+        self.scopes.push(scope);
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn visit_block_list(&mut self, statements: ListId) {
+        if self.depth == 0 {
+            for statement in self.ast.list(statements) {
+                self.visit_stmt(*statement);
             }
+            return;
         }
-        StmtKind::While { test, body } => {
-            scan_refs_expression(ast, test, nested, names);
-            scan_refs_statement(ast, body, nested, names);
+        let mut scope = HashSet::new();
+        for statement in self.ast.list(statements) {
+            self.collect_block_binding(*statement, &mut scope);
         }
-        StmtKind::DoWhile { body, test } => {
-            scan_refs_statement(ast, body, nested, names);
-            scan_refs_expression(ast, test, nested, names);
+        self.push_scope(scope);
+        for statement in self.ast.list(statements) {
+            self.visit_stmt(*statement);
         }
-        StmtKind::For {
-            init,
-            test,
-            update,
-            body,
-        } => {
-            if let Some(init) = init {
-                match init {
-                    ForInit::Var(declaration) => scan_refs_declaration(ast, declaration, nested, names),
-                    ForInit::Expr(expression) => scan_refs_expression(ast, expression, nested, names),
+        self.pop_scope();
+    }
+
+    fn collect_block_binding(&self, statement: StmtId, scope: &mut HashSet<String>) {
+        match self.ast.stmt_kind(statement) {
+            StmtKind::Var(declaration) if declaration.kind != VarKind::Var => {
+                for declarator in self.ast.list(declaration.declarations) {
+                    let declarator = self.ast.var_declarator(*declarator);
+                    collect_pattern_names_into(self.ast, declarator.pattern, scope);
                 }
             }
-            if let Some(test) = test {
-                scan_refs_expression(ast, test, nested, names);
+            StmtKind::Class(class) => {
+                if let Some(name) = self.ast.class(class).name {
+                    scope.insert(self.ast.str(name).to_owned());
+                }
             }
-            if let Some(update) = update {
-                scan_refs_expression(ast, update, nested, names);
+            StmtKind::Function(function) => {
+                if let Some(name) = self.ast.function(function).name {
+                    scope.insert(self.ast.str(name).to_owned());
+                }
             }
-            scan_refs_statement(ast, body, nested, names);
+            StmtKind::Export(export) => {
+                if let ExportKind::Declaration(declaration) = export.kind {
+                    self.collect_block_binding(declaration, scope);
+                }
+            }
+            _ => {}
         }
-        StmtKind::ForIn { left, right, body } | StmtKind::ForOf { left, right, body } => {
-            match left {
-                ForInit::Var(declaration) => scan_refs_declaration(ast, declaration, nested, names),
-                ForInit::Expr(expression) => scan_refs_expression(ast, expression, nested, names),
+    }
+
+    fn visit_stmt(&mut self, statement: StmtId) {
+        match self.ast.stmt_kind(statement) {
+            StmtKind::Empty
+            | StmtKind::Break(_)
+            | StmtKind::Continue(_)
+            | StmtKind::Debugger
+            | StmtKind::Import(_) => {}
+            StmtKind::Expr(expression) | StmtKind::Throw(expression) => {
+                self.visit_expr(expression);
             }
-            scan_refs_expression(ast, right, nested, names);
-            scan_refs_statement(ast, body, nested, names);
+            StmtKind::Return(expression) => {
+                if let Some(expression) = expression {
+                    self.visit_expr(expression);
+                }
+            }
+            StmtKind::Block(statements) => self.visit_block_list(statements),
+            StmtKind::Var(declaration) => {
+                for declarator in self.ast.list(declaration.declarations) {
+                    let declarator = self.ast.var_declarator(*declarator);
+                    self.visit_pattern_refs(declarator.pattern);
+                    if let Some(init) = declarator.init {
+                        self.visit_expr(init);
+                    }
+                }
+            }
+            StmtKind::Function(function) => self.visit_nested_function(function, false),
+            StmtKind::Class(class) => self.visit_nested_class(class, false),
+            StmtKind::Export(export) => match export.kind {
+                ExportKind::Default(expression) => self.visit_expr(expression),
+                ExportKind::Declaration(statement) => self.visit_stmt(statement),
+                ExportKind::Named(_) | ExportKind::All { .. } => {}
+            },
+            StmtKind::If {
+                test,
+                consequent,
+                alternate,
+            } => {
+                self.visit_expr(test);
+                self.visit_stmt(consequent);
+                if let Some(alternate) = alternate {
+                    self.visit_stmt(alternate);
+                }
+            }
+            StmtKind::While { test, body } => {
+                self.visit_expr(test);
+                self.visit_stmt(body);
+            }
+            StmtKind::DoWhile { body, test } => {
+                self.visit_stmt(body);
+                self.visit_expr(test);
+            }
+            StmtKind::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                let scope = match init {
+                    Some(ForInit::Var(declaration)) if declaration.kind != VarKind::Var => {
+                        let mut scope = HashSet::new();
+                        for declarator in self.ast.list(declaration.declarations) {
+                            collect_pattern_names_into(
+                                self.ast,
+                                self.ast.var_declarator(*declarator).pattern,
+                                &mut scope,
+                            );
+                        }
+                        Some(scope)
+                    }
+                    _ => None,
+                };
+                let pushed = self.depth > 0 && scope.is_some();
+                if pushed {
+                    self.push_scope(scope.unwrap_or_default());
+                }
+                if let Some(init) = init {
+                    match init {
+                        ForInit::Var(declaration) => {
+                            for declarator in self.ast.list(declaration.declarations) {
+                                let declarator = self.ast.var_declarator(*declarator);
+                                self.visit_pattern_refs(declarator.pattern);
+                                if let Some(init) = declarator.init {
+                                    self.visit_expr(init);
+                                }
+                            }
+                        }
+                        ForInit::Expr(expression) => self.visit_expr(expression),
+                    }
+                }
+                if let Some(test) = test {
+                    self.visit_expr(test);
+                }
+                if let Some(update) = update {
+                    self.visit_expr(update);
+                }
+                self.visit_stmt(body);
+                if pushed {
+                    self.pop_scope();
+                }
+            }
+            StmtKind::ForIn { left, right, body } | StmtKind::ForOf { left, right, body } => {
+                let scope = match left {
+                    ForInit::Var(declaration) if declaration.kind != VarKind::Var => {
+                        let mut scope = HashSet::new();
+                        for declarator in self.ast.list(declaration.declarations) {
+                            collect_pattern_names_into(
+                                self.ast,
+                                self.ast.var_declarator(*declarator).pattern,
+                                &mut scope,
+                            );
+                        }
+                        Some(scope)
+                    }
+                    _ => None,
+                };
+                let pushed = self.depth > 0 && scope.is_some();
+                if pushed {
+                    self.push_scope(scope.unwrap_or_default());
+                }
+                match left {
+                    ForInit::Var(declaration) => {
+                        for declarator in self.ast.list(declaration.declarations) {
+                            self.visit_pattern_refs(self.ast.var_declarator(*declarator).pattern);
+                        }
+                    }
+                    ForInit::Expr(expression) => self.visit_expr(expression),
+                }
+                self.visit_expr(right);
+                self.visit_stmt(body);
+                if pushed {
+                    self.pop_scope();
+                }
+            }
+            StmtKind::Try {
+                block,
+                handler,
+                finalizer,
+            } => {
+                self.visit_block_list(block);
+                if let Some(handler) = handler {
+                    let pushed = self.depth > 0 && handler.param.is_some();
+                    if let Some(param) = handler.param {
+                        if pushed {
+                            let mut scope = HashSet::new();
+                            collect_pattern_names_into(self.ast, param, &mut scope);
+                            self.push_scope(scope);
+                        }
+                        self.visit_pattern_refs(param);
+                    }
+                    self.visit_block_list(handler.body);
+                    if pushed {
+                        self.pop_scope();
+                    }
+                }
+                if let Some(finalizer) = finalizer {
+                    self.visit_block_list(finalizer);
+                }
+            }
+            StmtKind::Switch {
+                discriminant,
+                cases,
+            } => {
+                self.visit_expr(discriminant);
+                let mut scope = HashSet::new();
+                for case in self.ast.list(cases) {
+                    let case = self.ast.switch_case(*case);
+                    for statement in self.ast.list(case.body) {
+                        self.collect_block_binding(*statement, &mut scope);
+                    }
+                }
+                let pushed = self.depth > 0;
+                if pushed {
+                    self.push_scope(scope);
+                }
+                for case in self.ast.list(cases) {
+                    let case = self.ast.switch_case(*case);
+                    if let Some(test) = case.test {
+                        self.visit_expr(test);
+                    }
+                    for statement in self.ast.list(case.body) {
+                        self.visit_stmt(*statement);
+                    }
+                }
+                if pushed {
+                    self.pop_scope();
+                }
+            }
+            StmtKind::Labeled { body, .. } => self.visit_stmt(body),
+        }
+    }
+
+    fn visit_expr(&mut self, expression: ExprId) {
+        match self.ast.expr_kind(expression) {
+            ExprKind::Literal(_) | ExprKind::This => {}
+            ExprKind::Ident(name) => self.record_name(name),
+            ExprKind::Function(function) => self.visit_nested_function(function, true),
+            ExprKind::Arrow(function) => self.visit_nested_function(function, false),
+            ExprKind::Class(class) => self.visit_nested_class(class, true),
+            ExprKind::Array(elements) => {
+                for element in self.ast.list(elements) {
+                    match unpack_array_element(*element) {
+                        ArrayElement::Hole => {}
+                        ArrayElement::Expr(expression)
+                        | ArrayElement::Spread(expression) => self.visit_expr(expression),
+                    }
+                }
+            }
+            ExprKind::Object(properties) => {
+                for property in self.ast.list(properties) {
+                    match self.ast.object_property(*property) {
+                        ObjectProperty::KeyValue { key, value } => {
+                            self.visit_property_name_refs(key);
+                            self.visit_expr(value);
+                        }
+                        ObjectProperty::Shorthand(name) => self.record_name(name),
+                        ObjectProperty::Method { key, function, .. } => {
+                            self.visit_property_name_refs(key);
+                            self.visit_nested_function(function, false);
+                        }
+                        ObjectProperty::Spread(expression) => self.visit_expr(expression),
+                    }
+                }
+            }
+            ExprKind::Unary { argument, .. }
+            | ExprKind::Update { argument, .. }
+            | ExprKind::Spread(argument)
+            | ExprKind::Await(argument)
+            | ExprKind::YieldStar(argument) => self.visit_expr(argument),
+            ExprKind::Yield(expression) => {
+                if let Some(expression) = expression {
+                    self.visit_expr(expression);
+                }
+            }
+            ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+                self.visit_expr(left);
+                self.visit_expr(right);
+            }
+            ExprKind::Assign { target, value, .. } => {
+                self.visit_expr(target);
+                self.visit_expr(value);
+            }
+            ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                self.visit_expr(test);
+                self.visit_expr(consequent);
+                self.visit_expr(alternate);
+            }
+            ExprKind::Sequence(expressions) => {
+                for expression in self.ast.list(expressions) {
+                    self.visit_expr(*expression);
+                }
+            }
+            ExprKind::Member {
+                object, property, ..
+            } => {
+                self.visit_expr(object);
+                match property {
+                    MemberProperty::Ident(_) => {}
+                    MemberProperty::Computed(expression) => self.visit_expr(expression),
+                }
+            }
+            ExprKind::Call {
+                callee, arguments, ..
+            } => {
+                self.visit_expr(callee);
+                for argument in self.ast.list(arguments) {
+                    match unpack_argument(*argument) {
+                        Argument::Expr(expression) | Argument::Spread(expression) => {
+                            self.visit_expr(expression);
+                        }
+                    }
+                }
+            }
+            ExprKind::New { callee, arguments } => {
+                self.visit_expr(callee);
+                for argument in self.ast.list(arguments) {
+                    match unpack_argument(*argument) {
+                        Argument::Expr(expression) | Argument::Spread(expression) => {
+                            self.visit_expr(expression);
+                        }
+                    }
+                }
+            }
+            ExprKind::Template { expressions, .. } => {
+                for expression in self.ast.list(expressions) {
+                    self.visit_expr(*expression);
+                }
+            }
+            ExprKind::TaggedTemplate {
+                tag, expressions, ..
+            } => {
+                self.visit_expr(tag);
+                for expression in self.ast.list(expressions) {
+                    self.visit_expr(*expression);
+                }
+            }
+        }
+    }
+
+    fn visit_property_name_refs(&mut self, key: PropertyName) {
+        if let PropertyName::Computed(expression) = key {
+            self.visit_expr(expression);
+        }
+    }
+
+    fn visit_pattern_refs(&mut self, pattern: PatternId) {
+        match self.ast.pattern(pattern) {
+            Pattern::Ident(_) => {}
+            Pattern::Rest(inner) => self.visit_pattern_refs(inner),
+            Pattern::Array(elements) => {
+                for element in self.ast.list(elements) {
+                    if *element != NO_NODE {
+                        self.visit_pattern_refs(*element);
+                    }
+                }
+            }
+            Pattern::Object(properties) => {
+                for property in self.ast.list(properties) {
+                    let property = self.ast.object_pattern_property(*property);
+                    self.visit_property_name_refs(property.key);
+                    self.visit_pattern_refs(property.value);
+                }
+            }
+            Pattern::Assign { target, default } => {
+                self.visit_pattern_refs(target);
+                self.visit_expr(default);
+            }
+        }
+    }
+
+    fn visit_nested_function(&mut self, function: FunctionId, bind_name: bool) {
+        let function = self.ast.function(function);
+        let mut scope = HashSet::new();
+        if bind_name
+            && let Some(name) = function.name
+        {
+            scope.insert(self.ast.str(name).to_owned());
+        }
+        for param in self.ast.list(function.params) {
+            collect_pattern_names_into(self.ast, *param, &mut scope);
+        }
+        if let FunctionBody::Block(statements) = function.body {
+            collect_var_scope_names(self.ast, statements, &mut scope);
+        }
+        self.push_scope(scope);
+        self.depth += 1;
+        for param in self.ast.list(function.params) {
+            self.visit_pattern_refs(*param);
+        }
+        match function.body {
+            FunctionBody::Block(statements) => self.visit_block_list(statements),
+            FunctionBody::Expr(expression) => self.visit_expr(expression),
+        }
+        self.depth -= 1;
+        self.pop_scope();
+    }
+
+    fn visit_nested_class(&mut self, class: ClassId, bind_name: bool) {
+        let class = self.ast.class(class);
+        let mut scope = HashSet::new();
+        if bind_name
+            && let Some(name) = class.name
+        {
+            scope.insert(self.ast.str(name).to_owned());
+        }
+        self.push_scope(scope);
+        self.depth += 1;
+        if let Some(super_class) = class.super_class {
+            self.visit_expr(super_class);
+        }
+        for element in self.ast.list(class.elements) {
+            let element = self.ast.class_element(*element);
+            self.visit_property_name_refs(element.key);
+            if let Some(value) = element.value {
+                self.visit_expr(value);
+            }
+            if let Some(function) = element.function {
+                self.visit_nested_function(function, false);
+            }
+        }
+        self.depth -= 1;
+        self.pop_scope();
+    }
+}
+
+fn collect_pattern_names_into(ast: &Program, pattern: PatternId, names: &mut HashSet<String>) {
+    match ast.pattern(pattern) {
+        Pattern::Ident(name) => {
+            names.insert(ast.str(name).to_owned());
+        }
+        Pattern::Assign { target, .. } => collect_pattern_names_into(ast, target, names),
+        Pattern::Array(elements) => {
+            for element in ast.list(elements) {
+                if *element != NO_NODE {
+                    collect_pattern_names_into(ast, *element, names);
+                }
+            }
+        }
+        Pattern::Object(properties) => {
+            for property in ast.list(properties) {
+                collect_pattern_names_into(
+                    ast,
+                    ast.object_pattern_property(*property).value,
+                    names,
+                );
+            }
+        }
+        Pattern::Rest(inner) => collect_pattern_names_into(ast, inner, names),
+    }
+}
+
+/// Function-scoped `var` bindings of a function body (not descending into
+/// nested functions), used to resolve nested references accurately.
+fn collect_var_scope_names(ast: &Program, statements: ListId, names: &mut HashSet<String>) {
+    for statement in ast.list(statements) {
+        collect_var_scope_stmt(ast, *statement, names);
+    }
+}
+
+fn collect_var_scope_stmt(ast: &Program, statement: StmtId, names: &mut HashSet<String>) {
+    match ast.stmt_kind(statement) {
+        StmtKind::Var(declaration) if declaration.kind == VarKind::Var => {
+            for declarator in ast.list(declaration.declarations) {
+                collect_pattern_names_into(ast, ast.var_declarator(*declarator).pattern, names);
+            }
+        }
+        StmtKind::Export(export) => {
+            if let ExportKind::Declaration(inner) = export.kind {
+                collect_var_scope_stmt(ast, inner, names);
+            }
+        }
+        StmtKind::Block(statements) => collect_var_scope_names(ast, statements, names),
+        StmtKind::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            collect_var_scope_stmt(ast, consequent, names);
+            if let Some(alternate) = alternate {
+                collect_var_scope_stmt(ast, alternate, names);
+            }
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::DoWhile { body, .. }
+        | StmtKind::Labeled { body, .. } => collect_var_scope_stmt(ast, body, names),
+        StmtKind::For { init, body, .. } => {
+            if let Some(ForInit::Var(declaration)) = init
+                && declaration.kind == VarKind::Var
+            {
+                for declarator in ast.list(declaration.declarations) {
+                    collect_pattern_names_into(ast, ast.var_declarator(*declarator).pattern, names);
+                }
+            }
+            collect_var_scope_stmt(ast, body, names);
+        }
+        StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
+            if let ForInit::Var(declaration) = left
+                && declaration.kind == VarKind::Var
+            {
+                for declarator in ast.list(declaration.declarations) {
+                    collect_pattern_names_into(ast, ast.var_declarator(*declarator).pattern, names);
+                }
+            }
+            collect_var_scope_stmt(ast, body, names);
         }
         StmtKind::Try {
             block,
             handler,
             finalizer,
         } => {
-            scan_refs_statements(ast, block, nested, names);
+            collect_var_scope_names(ast, block, names);
             if let Some(handler) = handler {
-                if let Some(param) = handler.param {
-                    scan_refs_pattern(ast, param, nested, names);
-                }
-                scan_refs_statements(ast, handler.body, nested, names);
+                collect_var_scope_names(ast, handler.body, names);
             }
             if let Some(finalizer) = finalizer {
-                scan_refs_statements(ast, finalizer, nested, names);
+                collect_var_scope_names(ast, finalizer, names);
             }
         }
-        StmtKind::Switch {
-            discriminant,
-            cases,
-        } => {
-            scan_refs_expression(ast, discriminant, nested, names);
+        StmtKind::Switch { cases, .. } => {
             for case in ast.list(cases) {
-                let case = ast.switch_case(*case);
-                if let Some(test) = case.test {
-                    scan_refs_expression(ast, test, nested, names);
-                }
-                scan_refs_statements(ast, case.body, nested, names);
+                collect_var_scope_names(ast, ast.switch_case(*case).body, names);
             }
         }
-        StmtKind::Labeled { body, .. } => scan_refs_statement(ast, body, nested, names),
+        _ => {}
     }
 }
 
-fn scan_refs_declaration(ast: &Program, declaration: VarDecl, nested: bool, names: &mut HashSet<String>) {
-    for declarator in ast.list(declaration.declarations) {
-        let declarator = ast.var_declarator(*declarator);
-        scan_refs_pattern(ast, declarator.pattern, nested, names);
-        if let Some(init) = declarator.init {
-            scan_refs_expression(ast, init, nested, names);
-        }
+/// All names declared in a function body (parameters included), excluding
+/// nested function bodies and class element bodies. Used to decide whether
+/// the function really needs its own environment frame.
+pub(super) fn function_declared_names(
+    ast: &Program,
+    params: ListId,
+    body: FunctionBody,
+) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for param in ast.list(params) {
+        collect_pattern_names_into(ast, *param, &mut names);
+    }
+    if let FunctionBody::Block(statements) = body {
+        collect_all_declared_names(ast, statements, &mut names);
+    }
+    names
+}
+
+fn collect_all_declared_names(
+    ast: &Program,
+    statements: ListId,
+    names: &mut HashSet<String>,
+) {
+    for statement in ast.list(statements) {
+        collect_all_declared_stmt(ast, *statement, names);
     }
 }
 
-/// Only default values and computed keys are references; the bound names are
-/// declarations of the nested scope.
-fn scan_refs_pattern(ast: &Program, pattern: PatternId, nested: bool, names: &mut HashSet<String>) {
-    match ast.pattern(pattern) {
-        Pattern::Ident(_) => {}
-        Pattern::Rest(inner) => scan_refs_pattern(ast, inner, nested, names),
-        Pattern::Array(elements) => {
-            for element in ast.list(elements) {
-                if *element != NO_NODE {
-                    scan_refs_pattern(ast, *element, nested, names);
-                }
+fn collect_all_declared_stmt(ast: &Program, statement: StmtId, names: &mut HashSet<String>) {
+    match ast.stmt_kind(statement) {
+        StmtKind::Var(declaration) => {
+            for declarator in ast.list(declaration.declarations) {
+                collect_pattern_names_into(ast, ast.var_declarator(*declarator).pattern, names);
             }
         }
-        Pattern::Object(properties) => {
-            for property in ast.list(properties) {
-                let property = ast.object_pattern_property(*property);
-                if let PropertyName::Computed(expression) = property.key {
-                    scan_refs_expression(ast, expression, nested, names);
-                }
-                scan_refs_pattern(ast, property.value, nested, names);
-            }
-        }
-        Pattern::Assign { target, default } => {
-            scan_refs_pattern(ast, target, nested, names);
-            scan_refs_expression(ast, default, nested, names);
-        }
-    }
-}
-
-fn scan_refs_function(ast: &Program, function: FunctionId, names: &mut HashSet<String>) {
-    let function = ast.function(function);
-    for param in ast.list(function.params) {
-        scan_refs_pattern(ast, *param, true, names);
-    }
-    match function.body {
-        FunctionBody::Block(statements) => scan_refs_statements(ast, statements, true, names),
-        FunctionBody::Expr(expression) => scan_refs_expression(ast, expression, true, names),
-    }
-}
-
-fn scan_refs_class(ast: &Program, class: ClassId, names: &mut HashSet<String>) {
-    let class = ast.class(class);
-    if let Some(super_class) = class.super_class {
-        scan_refs_expression(ast, super_class, true, names);
-    }
-    for element in ast.list(class.elements) {
-        let element = ast.class_element(*element);
-        if let PropertyName::Computed(expression) = element.key {
-            scan_refs_expression(ast, expression, true, names);
-        }
-        if let Some(value) = element.value {
-            scan_refs_expression(ast, value, true, names);
-        }
-        if let Some(function) = element.function {
-            scan_refs_function(ast, function, names);
-        }
-    }
-}
-
-fn scan_refs_expression(ast: &Program, expression: ExprId, nested: bool, names: &mut HashSet<String>) {
-    match ast.expr_kind(expression) {
-        ExprKind::Literal(_) | ExprKind::This => {}
-        ExprKind::Ident(name) => {
-            if nested {
+        StmtKind::Function(function) => {
+            if let Some(name) = ast.function(function).name {
                 names.insert(ast.str(name).to_owned());
             }
         }
-        ExprKind::Function(function) | ExprKind::Arrow(function) => {
-            scan_refs_function(ast, function, names);
-        }
-        ExprKind::Class(class) => scan_refs_class(ast, class, names),
-        ExprKind::Array(elements) => {
-            for element in ast.list(elements) {
-                match unpack_array_element(*element) {
-                    ArrayElement::Hole => {}
-                    ArrayElement::Expr(expression) | ArrayElement::Spread(expression) => {
-                        scan_refs_expression(ast, expression, nested, names);
-                    }
-                }
+        StmtKind::Class(class) => {
+            if let Some(name) = ast.class(class).name {
+                names.insert(ast.str(name).to_owned());
             }
         }
-        ExprKind::Object(properties) => {
-            for property in ast.list(properties) {
-                match ast.object_property(*property) {
-                    ObjectProperty::KeyValue { key, value } => {
-                        if let PropertyName::Computed(expression) = key {
-                            scan_refs_expression(ast, expression, nested, names);
-                        }
-                        scan_refs_expression(ast, value, nested, names);
-                    }
-                    ObjectProperty::Shorthand(name) => {
-                        if nested {
+        StmtKind::Export(export) => {
+            if let ExportKind::Declaration(inner) = export.kind {
+                collect_all_declared_stmt(ast, inner, names);
+            }
+        }
+        StmtKind::Import(import) => {
+            for specifier in ast.list(import.specifiers) {
+                let local = match ast.import_specifier(*specifier) {
+                    ImportSpecifier::Default(local)
+                    | ImportSpecifier::Namespace(local)
+                    | ImportSpecifier::Named { local, .. } => local,
+                };
+                names.insert(ast.str(local).to_owned());
+            }
+        }
+        StmtKind::Block(statements) => collect_all_declared_names(ast, statements, names),
+        StmtKind::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            collect_all_declared_stmt(ast, consequent, names);
+            if let Some(alternate) = alternate {
+                collect_all_declared_stmt(ast, alternate, names);
+            }
+        }
+        StmtKind::While { body, .. }
+        | StmtKind::DoWhile { body, .. }
+        | StmtKind::Labeled { body, .. } => collect_all_declared_stmt(ast, body, names),
+        StmtKind::For { init, body, .. } => {
+            if let Some(ForInit::Var(declaration)) = init {
+                for declarator in ast.list(declaration.declarations) {
+                    collect_pattern_names_into(ast, ast.var_declarator(*declarator).pattern, names);
+                }
+            }
+            collect_all_declared_stmt(ast, body, names);
+        }
+        StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
+            if let ForInit::Var(declaration) = left {
+                for declarator in ast.list(declaration.declarations) {
+                    collect_pattern_names_into(ast, ast.var_declarator(*declarator).pattern, names);
+                }
+            }
+            collect_all_declared_stmt(ast, body, names);
+        }
+        StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            collect_all_declared_names(ast, block, names);
+            if let Some(handler) = handler {
+                if let Some(param) = handler.param {
+                    collect_pattern_names_into(ast, param, names);
+                }
+                collect_all_declared_names(ast, handler.body, names);
+            }
+            if let Some(finalizer) = finalizer {
+                collect_all_declared_names(ast, finalizer, names);
+            }
+        }
+        StmtKind::Switch { cases, .. } => {
+            for case in ast.list(cases) {
+                collect_all_declared_names(ast, ast.switch_case(*case).body, names);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Frame-owned bindings introduced by a top-level script. Top-level
+/// `var`/function/import declarations live on the global object; lexical
+/// declarations (and declarations inside blocks) live in the script frame.
+pub(super) fn script_frame_names(ast: &Program, statements: ListId) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for statement in ast.list(statements) {
+        match ast.stmt_kind(*statement) {
+            StmtKind::Var(declaration) if declaration.kind != VarKind::Var => {
+                for declarator in ast.list(declaration.declarations) {
+                    collect_pattern_names_into(ast, ast.var_declarator(*declarator).pattern, &mut names);
+                }
+            }
+            StmtKind::Class(class) => {
+                if let Some(name) = ast.class(class).name {
+                    names.insert(ast.str(name).to_owned());
+                }
+            }
+            StmtKind::Export(export) => {
+                if let ExportKind::Declaration(inner) = export.kind {
+                    collect_all_declared_stmt(ast, inner, &mut names);
+                }
+            }
+            _ => collect_nested_frame_names(ast, *statement, &mut names),
+        }
+    }
+    names
+}
+
+fn collect_nested_frame_names(ast: &Program, statement: StmtId, names: &mut HashSet<String>) {
+    match ast.stmt_kind(statement) {
+        StmtKind::Empty
+        | StmtKind::Break(_)
+        | StmtKind::Continue(_)
+        | StmtKind::Debugger
+        | StmtKind::Import(_)
+        | StmtKind::Function(_) => {}
+        StmtKind::Var(declaration) if declaration.kind != VarKind::Var => {
+            for declarator in ast.list(declaration.declarations) {
+                collect_pattern_names_into(ast, ast.var_declarator(*declarator).pattern, names);
+            }
+        }
+        StmtKind::Class(class) => {
+            if let Some(name) = ast.class(class).name {
+                names.insert(ast.str(name).to_owned());
+            }
+        }
+        StmtKind::Export(export) => {
+            if let ExportKind::Declaration(inner) = export.kind {
+                collect_nested_frame_names(ast, inner, names);
+            }
+        }
+        StmtKind::Block(statements) => {
+            for statement in ast.list(statements) {
+                match ast.stmt_kind(*statement) {
+                    StmtKind::Function(function) => {
+                        if let Some(name) = ast.function(function).name {
                             names.insert(ast.str(name).to_owned());
                         }
                     }
-                    ObjectProperty::Spread(expression) => {
-                        scan_refs_expression(ast, expression, nested, names);
-                    }
-                    ObjectProperty::Method { key, function, .. } => {
-                        if let PropertyName::Computed(expression) = key {
-                            scan_refs_expression(ast, expression, nested, names);
-                        }
-                        scan_refs_function(ast, function, names);
-                    }
+                    _ => collect_nested_frame_names(ast, *statement, names),
                 }
             }
         }
-        ExprKind::Unary { argument, .. }
-        | ExprKind::Update { argument, .. }
-        | ExprKind::Spread(argument)
-        | ExprKind::Await(argument)
-        | ExprKind::YieldStar(argument) => scan_refs_expression(ast, argument, nested, names),
-        ExprKind::Yield(argument) => {
-            if let Some(argument) = argument {
-                scan_refs_expression(ast, argument, nested, names);
-            }
-        }
-        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-            scan_refs_expression(ast, left, nested, names);
-            scan_refs_expression(ast, right, nested, names);
-        }
-        ExprKind::Assign { target, value, .. } => {
-            scan_refs_expression(ast, target, nested, names);
-            scan_refs_expression(ast, value, nested, names);
-        }
-        ExprKind::Conditional {
-            test,
+        StmtKind::If {
             consequent,
             alternate,
-        } => {
-            scan_refs_expression(ast, test, nested, names);
-            scan_refs_expression(ast, consequent, nested, names);
-            scan_refs_expression(ast, alternate, nested, names);
-        }
-        ExprKind::Sequence(expressions) => {
-            for expression in ast.list(expressions) {
-                scan_refs_expression(ast, *expression, nested, names);
-            }
-        }
-        ExprKind::Member {
-            object, property, ..
-        } => {
-            scan_refs_expression(ast, object, nested, names);
-            if let MemberProperty::Computed(expression) = property {
-                scan_refs_expression(ast, expression, nested, names);
-            }
-        }
-        ExprKind::Call { callee, arguments, .. } => {
-            scan_refs_expression(ast, callee, nested, names);
-            for argument in ast.list(arguments) {
-                match unpack_argument(*argument) {
-                    Argument::Expr(expression) | Argument::Spread(expression) => {
-                        scan_refs_expression(ast, expression, nested, names);
-                    }
-                }
-            }
-        }
-        ExprKind::New { callee, arguments } => {
-            scan_refs_expression(ast, callee, nested, names);
-            for argument in ast.list(arguments) {
-                match unpack_argument(*argument) {
-                    Argument::Expr(expression) | Argument::Spread(expression) => {
-                        scan_refs_expression(ast, expression, nested, names);
-                    }
-                }
-            }
-        }
-        ExprKind::Template { expressions, .. } => {
-            for expression in ast.list(expressions) {
-                scan_refs_expression(ast, *expression, nested, names);
-            }
-        }
-        ExprKind::TaggedTemplate {
-            tag,
-            expressions,
             ..
         } => {
-            scan_refs_expression(ast, tag, nested, names);
-            for expression in ast.list(expressions) {
-                scan_refs_expression(ast, *expression, nested, names);
+            collect_nested_frame_names(ast, consequent, names);
+            if let Some(alternate) = alternate {
+                collect_nested_frame_names(ast, alternate, names);
             }
         }
+        StmtKind::While { body, .. }
+        | StmtKind::DoWhile { body, .. }
+        | StmtKind::Labeled { body, .. } => collect_nested_frame_names(ast, body, names),
+        StmtKind::For { init, body, .. } => {
+            if let Some(ForInit::Var(declaration)) = init
+                && declaration.kind != VarKind::Var
+            {
+                for declarator in ast.list(declaration.declarations) {
+                    collect_pattern_names_into(ast, ast.var_declarator(*declarator).pattern, names);
+                }
+            }
+            collect_nested_frame_names(ast, body, names);
+        }
+        StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
+            if let ForInit::Var(declaration) = left
+                && declaration.kind != VarKind::Var
+            {
+                for declarator in ast.list(declaration.declarations) {
+                    collect_pattern_names_into(ast, ast.var_declarator(*declarator).pattern, names);
+                }
+            }
+            collect_nested_frame_names(ast, body, names);
+        }
+        StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            for statement in ast.list(block) {
+                collect_nested_frame_names(ast, *statement, names);
+            }
+            if let Some(handler) = handler {
+                if let Some(param) = handler.param {
+                    collect_pattern_names_into(ast, param, names);
+                }
+                for statement in ast.list(handler.body) {
+                    collect_nested_frame_names(ast, *statement, names);
+                }
+            }
+            if let Some(finalizer) = finalizer {
+                for statement in ast.list(finalizer) {
+                    collect_nested_frame_names(ast, *statement, names);
+                }
+            }
+        }
+        StmtKind::Switch { cases, .. } => {
+            for case in ast.list(cases) {
+                for statement in ast.list(ast.switch_case(*case).body) {
+                    collect_nested_frame_names(ast, *statement, names);
+                }
+            }
+        }
+        _ => {}
     }
 }

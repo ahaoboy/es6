@@ -296,8 +296,16 @@ impl Compiler<'_> {
             frame.declare(name);
         }
         let size = frame.size;
+        let has_captured = names
+            .iter()
+            .any(|name| frame.captured_names.contains(name));
+        frame.env_layer = has_captured;
         self.local_frames.push(frame);
-        self.emit(Op::PushEnv(size));
+        if has_captured {
+            self.emit(Op::PushEnv(size));
+        } else {
+            self.emit(Op::PushScope(size));
+        }
         self.hoist_functions(statements, false)?;
         for statement in self.list(statements) {
             if matches!(self.stmt_kind(*statement), StmtKind::Function(_)) {
@@ -305,7 +313,11 @@ impl Compiler<'_> {
             }
             self.compile_statement(*statement)?;
         }
-        self.emit(Op::PopEnv);
+        if has_captured {
+            self.emit(Op::PopEnv);
+        } else {
+            self.emit(Op::PopScope);
+        }
         self.local_frames.pop();
         Ok(())
     }
@@ -563,24 +575,26 @@ impl Compiler<'_> {
             let Some(ForInit::Var(declaration)) = init else {
                 unreachable!();
             };
-            // QuickJS only materializes a fresh binding per iteration when a
-            // closure can observe it (`resolve_variables`, quickjs.c:35111).
-            // Without captures the loop variables live in the enclosing
-            // scope like `var`, which removes the per-iteration
-            // PushEnv/copy/PopEnv sequence entirely.
             let names: Vec<String> = self
                 .list(declaration.declarations)
                 .iter()
-                .flat_map(|declarator| pattern_names(self.ast, self.var_declarator(*declarator).pattern))
+                .flat_map(|declarator| {
+                    pattern_names(self.ast, self.var_declarator(*declarator).pattern)
+                })
                 .collect();
-            if self.local_frames.len() == 1 && !names.iter().any(|name| self.name_is_captured(name))
-            {
-                let frame = self.local_frames.last_mut().expect("scope frame");
+            let captured = names.iter().any(|name| self.name_is_captured(name));
+            if !captured {
+                // No closure can observe the loop variables: keep them in a
+                // flat lexical scope instead of materializing a fresh
+                // environment per iteration.
+                let mut frame = self.scope_frame();
                 for name in &names {
                     frame.declare(name);
                 }
+                let size = frame.size;
+                self.local_frames.push(frame);
+                self.emit(Op::PushScope(size));
                 self.compile_var_declaration(declaration)?;
-                // Fall through to the shared fused loop body below.
                 let start = self.position();
                 let end_jump = if let Some(test) = test {
                     Some(self.emit_test_jump(test, false)?)
@@ -592,7 +606,7 @@ impl Compiler<'_> {
                 let label = self.pending_label.take();
                 let break_context = BreakContext {
                     label: label.clone(),
-                    env_depth: self.local_frames.len(),
+                    env_depth: self.local_frames.len() - 1,
                     stack_cleanup: 0,
                     try_depth: self.try_depth,
                     jumps: Vec::new(),
@@ -634,6 +648,24 @@ impl Compiler<'_> {
                     }
                     jumped = true;
                 }
+                if !jumped
+                    && let Some(update) = update
+                    && let ExprKind::Update { op, argument, .. } = self.expr_kind(update)
+                    && let ExprKind::Ident(name) = self.expr_kind(argument)
+                    && let Some(reference) = self.resolve(self.text(name))
+                {
+                    self.emit(Op::UpdateVarJump {
+                        depth: reference.depth,
+                        slot: reference.slot,
+                        delta: if matches!(op, UpdateOp::Increment) {
+                            1
+                        } else {
+                            -1
+                        },
+                        target: start as u32,
+                    });
+                    jumped = true;
+                }
                 if !jumped {
                     if let Some(update) = update {
                         self.compile_expr(update)?;
@@ -643,9 +675,11 @@ impl Compiler<'_> {
                 }
                 let loop_context = self.loops.pop().unwrap();
                 let break_context = self.breakables.pop().unwrap();
+                let pop_pc = self.position();
+                self.emit(Op::PopScope);
                 let end = self.position();
                 if let Some(jump) = end_jump {
-                    self.patch_jump(jump, end);
+                    self.patch_jump(jump, pop_pc);
                 }
                 for jump in break_context.jumps {
                     self.patch_jump(jump, end);
@@ -653,10 +687,14 @@ impl Compiler<'_> {
                 for jump in loop_context.continue_jumps {
                     self.patch_jump(jump, continue_target);
                 }
-                let _ = start;
+                self.local_frames.pop();
                 return Ok(());
             }
+
+            // Captured loop bindings materialize a fresh binding per
+            // iteration (QuickJS `resolve_variables`, quickjs.c:35111).
             let mut frame = self.scope_frame();
+            frame.env_layer = true;
             for declarator in self.list(declaration.declarations) {
                 for name in pattern_names(self.ast, self.var_declarator(*declarator).pattern) {
                     frame.declare(&name);
@@ -670,6 +708,7 @@ impl Compiler<'_> {
             let loop_depth = self.local_frames.len();
 
             let mut iteration = self.scope_frame();
+            iteration.env_layer = true;
             iteration.bindings = bindings.clone();
             iteration.size = size;
             self.local_frames.push(iteration);
@@ -729,6 +768,7 @@ impl Compiler<'_> {
             self.local_frames.pop();
             self.emit(Op::PushEnv(size));
             let mut next = self.scope_frame();
+            next.env_layer = true;
             next.bindings = bindings.clone();
             next.size = size;
             self.local_frames.push(next);
@@ -767,7 +807,6 @@ impl Compiler<'_> {
             self.local_frames.pop();
             return Ok(());
         }
-
         match init {
             Some(ForInit::Var(declaration)) => self.compile_var_declaration(declaration)?,
             Some(ForInit::Expr(expression)) => {
@@ -878,32 +917,26 @@ impl Compiler<'_> {
         _is_await: bool,
     ) -> Result<(), ParseError> {
         let lexical = matches!(left, ForInit::Var(declaration) if declaration.kind != VarKind::Var);
-        // As with `for (let ...;;)`: only materialize a fresh binding per
-        // iteration when nested functions can observe it. Otherwise the
-        // binding lives in the enclosing scope and no per-iteration
-        // PushEnv/PopEnv pair is emitted.
-        let flat_binding = if lexical {
+        let captured = if lexical {
             let ForInit::Var(declaration) = left else {
                 unreachable!();
             };
-            let names: Vec<String> = self
-                .list(declaration.declarations)
+            self.list(declaration.declarations)
                 .first()
                 .map(|declarator| {
                     pattern_names(self.ast, self.var_declarator(*declarator).pattern)
                 })
-                .unwrap_or_default();
-            self.local_frames.len() == 1 && !names.iter().any(|name| self.name_is_captured(name))
+                .unwrap_or_default()
+                .iter()
+                .any(|name| self.name_is_captured(name))
         } else {
             false
         };
         let outer_depth = self.local_frames.len();
         self.compile_expr(right)?;
         self.emit(if is_in { Op::ForInInit } else { Op::IterInit });
-        let start = self.position();
-        let end_jump = self.emit_jump(Op::IterNext(0));
-        let mut iteration_size = 0;
-        if lexical && !flat_binding {
+        let mut flat_scope = false;
+        if lexical && !captured {
             let ForInit::Var(declaration) = left else {
                 unreachable!();
             };
@@ -913,20 +946,27 @@ impl Compiler<'_> {
                     frame.declare(&name);
                 }
             }
-            iteration_size = frame.size;
+            let size = frame.size;
             self.local_frames.push(frame);
-            self.emit(Op::PushEnv(iteration_size));
-        } else if lexical {
+            self.emit(Op::PushScope(size));
+            flat_scope = true;
+        }
+        let start = self.position();
+        let end_jump = self.emit_jump(Op::IterNext(0));
+        if lexical && captured {
             let ForInit::Var(declaration) = left else {
                 unreachable!();
             };
+            let mut frame = self.scope_frame();
+            frame.env_layer = true;
             if let Some(declarator) = self.list(declaration.declarations).first() {
-                let names = pattern_names(self.ast, self.var_declarator(*declarator).pattern);
-                let frame = self.local_frames.last_mut().expect("scope frame");
-                for name in &names {
-                    frame.declare(name);
+                for name in pattern_names(self.ast, self.var_declarator(*declarator).pattern) {
+                    frame.declare(&name);
                 }
             }
+            let size = frame.size;
+            self.local_frames.push(frame);
+            self.emit(Op::PushEnv(size));
         }
         match left {
             ForInit::Var(declaration) => {
@@ -946,11 +986,16 @@ impl Compiler<'_> {
             try_depth: self.try_depth,
             jumps: Vec::new(),
         };
+        let loop_env_depth = if flat_scope {
+            self.local_frames.len()
+        } else {
+            outer_depth
+        };
         let loop_context = LoopContext {
             label,
             exit_cleanup: 1,
             break_index: self.breakables.len(),
-            env_depth: outer_depth,
+            env_depth: loop_env_depth,
             stack_cleanup: 0,
             try_depth: self.try_depth,
             continue_target: Some(start),
@@ -961,23 +1006,30 @@ impl Compiler<'_> {
         self.compile_statement(body)?;
         let loop_context = self.loops.pop().unwrap();
         let break_context = self.breakables.pop().unwrap();
-        if lexical && !flat_binding {
+        if lexical && captured {
             self.emit(Op::PopEnv);
             self.local_frames.pop();
         }
         self.emit(Op::Jump(start as u32));
+        let pop_pc = self.position();
+        if flat_scope {
+            self.emit(Op::PopScope);
+            self.local_frames.pop();
+        }
         let end = self.position();
-        self.patch_jump(end_jump, end);
+        if flat_scope {
+            self.patch_jump(end_jump, pop_pc);
+        } else {
+            self.patch_jump(end_jump, end);
+        }
         for jump in break_context.jumps {
             self.patch_jump(jump, end);
         }
         for jump in loop_context.continue_jumps {
             self.patch_jump(jump, start);
         }
-        let _ = iteration_size;
         Ok(())
     }
-
     pub(super) fn compile_break(&mut self, label: Option<&str>) -> Result<(), ParseError> {
         let position = self
             .breakables
@@ -1073,8 +1125,12 @@ impl Compiler<'_> {
         for _ in try_depth..self.try_depth {
             self.emit(Op::TryEnd);
         }
-        for _ in env_depth..self.local_frames.len() {
-            self.emit(Op::PopEnv);
+        for index in (env_depth..self.local_frames.len()).rev() {
+            if self.local_frames[index].env_layer {
+                self.emit(Op::PopEnv);
+            } else {
+                self.emit(Op::PopScope);
+            }
         }
     }
 
@@ -1107,9 +1163,19 @@ impl Compiler<'_> {
                 }
             }
             let size = frame.size;
+            let has_captured = handler.param.is_some_and(|param| {
+                pattern_names(self.ast, param)
+                    .iter()
+                    .any(|name| frame.captured_names.contains(name))
+            });
+            frame.env_layer = has_captured;
             if size > 0 {
                 self.local_frames.push(frame);
-                self.emit(Op::PushEnv(size));
+                if has_captured {
+                    self.emit(Op::PushEnv(size));
+                } else {
+                    self.emit(Op::PushScope(size));
+                }
             }
             if let Some(param) = handler.param {
                 self.bind_pattern(param, BindingMode::Auto)?;
@@ -1124,7 +1190,11 @@ impl Compiler<'_> {
                 self.finally_stack.pop();
             }
             if size > 0 {
-                self.emit(Op::PopEnv);
+                if has_captured {
+                    self.emit(Op::PopEnv);
+                } else {
+                    self.emit(Op::PopScope);
+                }
                 self.local_frames.pop();
             }
         } else if let Some(finalizer) = finalizer {

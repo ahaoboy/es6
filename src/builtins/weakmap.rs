@@ -95,9 +95,10 @@ fn get(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsV
         .map(|object| object.into_ref())
         .ok_or_else(|| realm.type_error("WeakMap method called on incompatible receiver"))?;
     let key = require_key(realm, &arg(arguments, 0))?;
+    let key_id = WeakObjectMap::object_id(&key);
     let data = object.borrow();
     match &data.kind {
-        ObjectKind::WeakMap(map) => Ok(map.get(&key).cloned().unwrap_or(JsValue::Undefined)),
+        ObjectKind::WeakMap(map) => Ok(map.get_id(key_id).unwrap_or(JsValue::Undefined)),
         _ => Err(realm.type_error("WeakMap method called on incompatible receiver")),
     }
 }
@@ -108,11 +109,12 @@ fn set(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsV
         .map(|object| object.into_ref())
         .ok_or_else(|| realm.type_error("WeakMap method called on incompatible receiver"))?;
     let key = require_key(realm, &arg(arguments, 0))?;
+    let key_id = WeakObjectMap::object_id(&key);
     let value = arg(arguments, 1);
     let mut data = object.borrow_mut();
     match &mut data.kind {
         ObjectKind::WeakMap(map) => {
-            map.insert(&key, value);
+            map.insert_id(key_id, value);
             drop(data);
             Ok(this.clone())
         }
@@ -128,10 +130,11 @@ fn has(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsV
             realm.type_error("Weak collection method called on incompatible receiver")
         })?;
     let key = require_key(realm, &arg(arguments, 0))?;
+    let key_id = WeakObjectMap::object_id(&key);
     let data = object.borrow();
     let found = match &data.kind {
-        ObjectKind::WeakMap(map) => map.contains_key(&key),
-        ObjectKind::WeakSet(set) => set.contains_key(&key),
+        ObjectKind::WeakMap(map) => map.contains_key_id(key_id),
+        ObjectKind::WeakSet(set) => set.contains_key_id(key_id),
         _ => {
             return Err(realm.type_error("Weak collection method called on incompatible receiver"));
         }
@@ -147,10 +150,11 @@ fn delete(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<
             realm.type_error("Weak collection method called on incompatible receiver")
         })?;
     let key = require_key(realm, &arg(arguments, 0))?;
+    let key_id = WeakObjectMap::object_id(&key);
     let mut data = object.borrow_mut();
     let removed = match &mut data.kind {
-        ObjectKind::WeakMap(map) => map.remove(&key),
-        ObjectKind::WeakSet(set) => set.remove(&key),
+        ObjectKind::WeakMap(map) => map.remove_id(key_id),
+        ObjectKind::WeakSet(set) => set.remove_id(key_id),
         _ => {
             return Err(realm.type_error("Weak collection method called on incompatible receiver"));
         }
@@ -164,10 +168,11 @@ fn set_add(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult
         .map(|object| object.into_ref())
         .ok_or_else(|| realm.type_error("WeakSet method called on incompatible receiver"))?;
     let key = require_key(realm, &arg(arguments, 0))?;
+    let key_id = WeakObjectSet::object_id(&key);
     let mut data = object.borrow_mut();
     match &mut data.kind {
         ObjectKind::WeakSet(set) => {
-            set.insert(&key, JsValue::Undefined);
+            set.insert_id(key_id, JsValue::Undefined);
             drop(data);
             Ok(this.clone())
         }

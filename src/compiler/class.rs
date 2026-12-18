@@ -76,6 +76,7 @@ impl Compiler<'_> {
                 prop_caches: Vec::new(),
                 env_size: 0,
                 use_env: false,
+                own_env: false,
                 length: 0,
                 is_arrow: false,
                 is_async: false,
@@ -89,11 +90,6 @@ impl Compiler<'_> {
         }
         let instance_init = self.compile_field_initializer(&instance_fields)?;
         let static_init = self.compile_field_initializer(&static_fields)?;
-        if instance_init.as_ref().is_some_and(|def| def.use_env)
-            || static_init.as_ref().is_some_and(|def| def.use_env)
-        {
-            self.needs_env_link = true;
-        }
         let def = Rc::new(ClassDef {
             name: Rc::from(name.as_str()),
             constructor,
@@ -125,6 +121,10 @@ impl Compiler<'_> {
             self.capture_frames(),
             self.source_name.clone(),
         );
+        // Field initializers run in a synthetic function created for the
+        // class; preserve the enclosing environment chain so nested closures
+        // can still reach captured outer bindings.
+        child.needs_chain = !child.captured_frames.is_empty();
         child.strict = self.strict;
         for (name, initializer) in fields {
             child.emit(Op::This);

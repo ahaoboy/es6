@@ -98,17 +98,20 @@ impl<'a, 'b> Parser<'a, 'b> {
         source: &'a str,
         start: usize,
         end: usize,
+        line: usize,
+        column: usize,
         arena: &'b mut AstArena,
         scratch: &'b mut Vec<u32>,
     ) -> Result<Self, ParseError> {
-        let mut lexer = Lexer::with_range(source, start, end);
+        let mut lexer = Lexer::with_range(source, start, end, line, column);
         let current = lexer.next_token()?;
+        let previous_line = current.line;
         Ok(Self {
             source,
             lexer,
             current,
             peeked: None,
-            previous_line: 1,
+            previous_line,
             allow_in: true,
             yield_allowed: false,
             arena,
@@ -367,12 +370,15 @@ impl<'a, 'b> Parser<'a, 'b> {
     ) -> Result<ListId, ParseError> {
         let base = self.scratch.len();
         let source = self.source;
-        for span in &template.expressions {
+        for expression in &template.expressions {
+            let span = expression.span;
             let expression = {
                 let mut parser = Parser::new_range(
                     source,
                     span.start,
                     span.end,
+                    expression.line,
+                    expression.column,
                     &mut *self.arena,
                     &mut *self.scratch,
                 )?;

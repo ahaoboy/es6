@@ -140,6 +140,7 @@ pub(crate) fn run_frame(
     completion: Option<ObjRef>,
 ) -> JsResult<RunOutcome> {
     let use_env = definition.use_env;
+    let own_env = definition.own_env;
     let mut frame = take_frame(realm).unwrap_or_else(Frame::new);
     frame.definition = definition;
     frame.env = if use_env { env } else { None };
@@ -149,7 +150,7 @@ pub(crate) fn run_frame(
     frame.arguments = arguments;
     frame.pc = 0;
     frame.completion = completion;
-    frame.begin(use_env);
+    frame.begin(own_env);
     // A suspended yield carries its own frame out inside RunOutcome;
     // every other exit recycles it before returning.
     run_loop(realm, frame)
@@ -157,25 +158,21 @@ pub(crate) fn run_frame(
 
 /// Interpreter loop: fetch, dispatch, handle suspension and exceptions. The
 /// counterpart of the opcode switch in `JS_CallInternal` (quickjs.c:18051).
-#[allow(unsafe_code)]
 fn run_loop(realm: &mut Realm, mut frame: Box<Frame>) -> JsResult<RunOutcome> {
     // The frame owns the definition for the whole run and no opcode replaces
-    // it, so the bytecode buffer stays valid. Taking a raw slice avoids an
-    // `Rc` increment/decrement on every call.
-    let code = unsafe {
-        let definition = Rc::as_ptr(&frame.definition);
-        std::slice::from_raw_parts((*definition).code.as_ptr(), (*definition).code.len())
-    };
+    // it. Copying the small `Op` value out of the bytecode vector keeps the
+    // borrow confined to the fetch, so the loop needs no raw slice.
     // Program counter kept in a register; synchronized with `frame.pc` when
     // an opcode suspends, unwinds or returns.
     let mut pc = frame.pc;
     loop {
-        if pc >= code.len() {
+        let code_len = frame.definition.code.len();
+        if pc >= code_len {
             frame.pc = pc;
             recycle_frame(realm, frame);
             return Ok(RunOutcome::Return(JsValue::Undefined));
         }
-        let op = code[pc];
+        let op = frame.definition.code[pc];
         pc += 1;
         let step = ops::execute_op(realm, &mut frame, &mut pc, op);
         match step {
