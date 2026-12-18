@@ -175,8 +175,9 @@ pub struct Realm {
     pub(crate) active_timer: Option<u64>,
     #[cfg(feature = "timers")]
     pub(crate) active_timer_cancelled: bool,
-    /// Lazily created host modules returned by `require()`.
-    pub(crate) module_cache: std::collections::HashMap<String, JsValue>,
+    /// Compiled JavaScript module definitions, evaluated namespaces and host
+    /// modules returned by `require()`.
+    pub(crate) module_store: crate::module::ModuleStore,
     /// Number of bytecode calls currently on the native stack. QuickJS keeps
     /// the equivalent bound in `rt->stack_limit`.
     pub(crate) call_depth: usize,
@@ -283,7 +284,7 @@ impl Realm {
             active_timer: None,
             #[cfg(feature = "timers")]
             active_timer_cancelled: false,
-            module_cache: std::collections::HashMap::new(),
+            module_store: crate::module::ModuleStore::new(),
             call_depth: 0,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             trace_stack: crate::vm::error::stack_trace_enabled(),
@@ -808,6 +809,41 @@ impl Runtime {
         self.context.eval(source)
     }
 
+    /// `JS_NewModuleDef` (quickjs.c:4415): parse and compile a module without
+    /// running it.
+    pub fn declare_module(&self, name: &str, source: &str) -> Result<crate::module::Module<'_>> {
+        crate::module::Module::declare(crate::api::Ctx::new(&self.context), name, source)
+    }
+
+    /// Compile and register a JavaScript module for later imports.
+    pub fn define_module(&self, name: &str, source: &str) -> Result<()> {
+        self.context.define_module(name, source)
+    }
+
+    /// Read a JavaScript module from `path` and register it under `name`.
+    pub fn define_module_file(&self, name: &str, path: impl AsRef<std::path::Path>) -> Result<()> {
+        self.context.define_module_file(name, path)
+    }
+
+    /// Registry handle for assembling JavaScript and host modules.
+    pub fn modules(&self) -> crate::module::ModuleRegistry {
+        self.context.modules()
+    }
+
+    /// Declare and evaluate an ES module, returning its exports namespace.
+    pub fn eval_module(&self, name: &str, source: &str) -> Result<Object> {
+        self.context.eval_module(name, source)
+    }
+
+    /// Declare and evaluate an ES module, extracting its `default` export.
+    pub fn eval_module_default<T: crate::value::FromJs>(
+        &self,
+        name: &str,
+        source: &str,
+    ) -> Result<T> {
+        self.context.eval_module_default(name, source)
+    }
+
     pub fn execute_pending_job(&self) -> Result<bool> {
         self.context.execute_pending_job()
     }
@@ -909,10 +945,41 @@ impl Context {
         crate::module::Module::declare(crate::api::Ctx::new(self), name, source)
     }
 
+    /// Compile and register a JavaScript module in this context's module
+    /// registry. The module is evaluated lazily when imported or requested
+    /// through [`Context::modules`].
+    pub fn define_module(&self, name: &str, source: &str) -> Result<()> {
+        let mut realm = self.realm.borrow_mut();
+        crate::module::define_module(&mut realm, name, source)
+    }
+
+    /// Read a JavaScript module from `path` and register it under `name`.
+    pub fn define_module_file(&self, name: &str, path: impl AsRef<std::path::Path>) -> Result<()> {
+        let path = path.as_ref();
+        let source = std::fs::read_to_string(path)
+            .map_err(|error| Error::message(format!("failed to read {}: {error}", path.display())))?;
+        self.define_module(name, &source)
+    }
+
+    /// A convenience registry for assembling and evaluating JavaScript and
+    /// host modules.
+    pub fn modules(&self) -> crate::module::ModuleRegistry {
+        crate::module::ModuleRegistry::from_context(self.clone())
+    }
+
     /// Declare and evaluate an ES module, returning its exports namespace.
     pub fn eval_module(&self, name: &str, source: &str) -> Result<Object> {
         let exports = self.declare_module(name, source)?.eval()?;
         Ok(exports.into_raw())
+    }
+
+    /// Declare and evaluate an ES module, extracting its `default` export.
+    pub fn eval_module_default<T: crate::value::FromJs>(
+        &self,
+        name: &str,
+        source: &str,
+    ) -> Result<T> {
+        self.declare_module(name, source)?.eval_default()
     }
 
     /// Parse a JSON document with the realm's own parser.
@@ -947,8 +1014,8 @@ impl Context {
     pub fn register_module(&self, name: &str, value: JsValue) {
         self.realm
             .borrow_mut()
-            .module_cache
-            .insert(name.to_string(), value);
+            .module_store
+            .cache(name, value);
     }
 
     pub fn object(&self) -> Object {

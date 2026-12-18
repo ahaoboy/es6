@@ -56,7 +56,36 @@ following the style of `rquickjs`: `Context::with(|ctx| ...)` borrows a
 `Runtime::execute_pending_job`, `Runtime::is_job_pending` and
 `Runtime::run_jobs`. ES modules are declared and evaluated through
 `Context::declare_module` / `Context::eval_module`, which return the module's
-exports namespace.
+exports namespace. JavaScript modules can be registered and composed into a
+graph with `Runtime::modules` / `Context::modules`. A
+`ModuleRegistry` compiles definitions once, resolves static `import`
+declarations (including `export default` / `import default`), lazily evaluates
+dependencies and caches their namespaces:
+
+```rust
+use es6::Result;
+
+fn main() -> Result<()> {
+    let runtime = es6::Runtime::new()?;
+    let modules = runtime.modules();
+    modules.define(
+        "fib",
+        "export default function fib(n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }",
+    )?;
+    let exports = modules.eval(
+        "main",
+        "import fib from 'fib'; export default fib(10);",
+    )?;
+    let answer: f64 = exports.get("default")?;
+    assert_eq!(answer, 55.0);
+    Ok(())
+}
+```
+
+`Runtime::define_module` and `Context::define_module` are shorthands for
+registering a single module, while `Runtime::register_module` /
+`ModuleRegistry::register` inject host values into the same loader. Full runnable
+example: `cargo run --example fib_module`.
 
 ## Garbage collection
 

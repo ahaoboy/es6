@@ -401,6 +401,20 @@ pub(crate) fn execute_op(
             let deleted = Object::from_ref(realm.global.clone()).delete(&name);
             frame.stack.push(JsValue::Bool(deleted));
         }
+        Op::ImportDefault => {
+            let value = pop(&mut frame.stack)?;
+            let key = PropKey::from("default");
+            let has_default = match &value {
+                JsValue::Object(object) => object.borrow().has_own(&key),
+                _ => false,
+            };
+            let default = if has_default {
+                get_value_property(realm, &value, &key)?
+            } else {
+                value
+            };
+            frame.stack.push(default);
+        }
         Op::GetProp => {
             let key = pop(&mut frame.stack)?;
             let object = pop(&mut frame.stack)?;

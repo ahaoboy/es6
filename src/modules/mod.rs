@@ -45,8 +45,19 @@ fn require_module(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> 
         "path/posix" | "path/win32" => "path",
         other => other,
     };
-    if let Some(module) = realm.module_cache.get(cache_key) {
-        return Ok(module.clone());
+    if let Some(module) = realm.module_store.get_cached(name) {
+        return Ok(module);
+    }
+    if let Some(module) = crate::module::load_module(realm, name)? {
+        return Ok(module);
+    }
+    if cache_key != name {
+        if let Some(module) = realm.module_store.get_cached(cache_key) {
+            return Ok(module);
+        }
+        if let Some(module) = crate::module::load_module(realm, cache_key)? {
+            return Ok(module);
+        }
     }
 
     let module: Option<JsValue> = match name {
@@ -70,8 +81,8 @@ fn require_module(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> 
     match module {
         Some(module) => {
             realm
-                .module_cache
-                .insert(cache_key.to_string(), module.clone());
+                .module_store
+                .cache(cache_key, module.clone());
             Ok(module)
         }
         None => {

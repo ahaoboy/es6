@@ -253,6 +253,9 @@ pub enum Op {
     DeleteGlobal(u32),
 
     GetProp,
+    /// Extract the `default` export from a module namespace, falling back to
+    /// the namespace itself for host modules without a `default` property.
+    ImportDefault,
     SetProp,
     SetPropKeep,
     DeleteProp,

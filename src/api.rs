@@ -6,7 +6,7 @@
 
 use std::marker::PhantomData;
 
-use crate::module::Module;
+use crate::module::{Module, ModuleRegistry};
 use crate::object::PropKey;
 use crate::runtime::{Context, Error, Result};
 use crate::value::{FromJs, IntoJs, JsValue};
@@ -45,9 +45,29 @@ impl<'js> Ctx<'js> {
         Module::declare(*self, name, source)
     }
 
+    /// Compile and register a JavaScript module for later imports.
+    pub fn define_module(&self, name: &str, source: &str) -> Result<()> {
+        self.context.define_module(name, source)
+    }
+
+    /// Read a JavaScript module from `path` and register it under `name`.
+    pub fn define_module_file(&self, name: &str, path: impl AsRef<std::path::Path>) -> Result<()> {
+        self.context.define_module_file(name, path)
+    }
+
+    /// Module registry handle for assembling JavaScript and host modules.
+    pub fn modules(&self) -> ModuleRegistry {
+        self.context.modules()
+    }
+
     /// Declare and evaluate a module, returning its exports namespace.
     pub fn eval_module(&self, name: &str, source: &str) -> Result<Object<'js>> {
         self.declare_module(name, source)?.eval()
+    }
+
+    /// Declare and evaluate a module, extracting its `default` export.
+    pub fn eval_module_default<T: FromJs>(&self, name: &str, source: &str) -> Result<T> {
+        self.declare_module(name, source)?.eval_default()
     }
 
     /// Parse a JSON document into a JavaScript value.

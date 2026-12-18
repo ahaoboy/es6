@@ -31,23 +31,27 @@ impl Compiler<'_> {
 
         for specifier in self.list(import.specifiers) {
             match self.import_specifier(*specifier) {
-                ImportSpecifier::Default(local) | ImportSpecifier::Namespace(local) => {
+                ImportSpecifier::Namespace(local) => {
                     let local = self.text(local);
                     self.emit(Op::Dup);
                     self.store_ident(local, BindingMode::Auto);
                 }
+                ImportSpecifier::Default(local) => {
+                    let local = self.text(local);
+                    self.emit(Op::Dup);
+                    self.emit(Op::ImportDefault);
+                    self.store_ident(local, BindingMode::Auto);
+                }
                 ImportSpecifier::Named { imported, local } => {
                     let imported = self.text(imported);
+                    let local = self.text(local);
+                    self.emit(Op::Dup);
                     if imported == "default" {
-                        let local = self.text(local);
-                        self.emit(Op::Dup);
-                        self.store_ident(local, BindingMode::Auto);
+                        self.emit(Op::ImportDefault);
                     } else {
-                        let local = self.text(local);
-                        self.emit(Op::Dup);
                         self.emit_get_prop_const(imported);
-                        self.store_ident(local, BindingMode::Auto);
                     }
+                    self.store_ident(local, BindingMode::Auto);
                 }
             }
         }

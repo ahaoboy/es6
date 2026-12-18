@@ -57,7 +57,7 @@ pub mod value;
 pub mod vm;
 
 pub use api::{Array, Ctx, Function, Object, Value};
-pub use module::Module;
+pub use module::{Module, ModuleRegistry};
 pub use object::Property;
 pub use runtime::{Context, Error, Result, Runtime};
 pub use string::JsString;
