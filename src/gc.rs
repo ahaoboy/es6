@@ -271,8 +271,8 @@ impl Drop for Heap {
     }
 }
 
-const MAX_POOLED_OBJECTS: usize = 1 << 15;
-const MAX_POOLED_ENVS: usize = 1 << 14;
+const MAX_POOLED_OBJECTS: usize = 1 << 13;
+const MAX_POOLED_ENVS: usize = 1 << 11;
 
 #[inline(always)]
 unsafe fn pop_free_object(heap: *mut Heap) -> Option<Raw> {
@@ -841,6 +841,39 @@ unsafe fn run_cycle_collector(heap: *mut Heap) {
     }
 }
 
+/// Release every recycled allocation back to the system allocator. Called
+/// when a realm is torn down so a finished runtime does not keep pooled memory.
+pub(crate) fn trim_pools() {
+    unsafe {
+        let heap = heap();
+        let object_layout = Layout::new::<GcBox<GcRefCell<ObjectData>>>();
+        let objects = std::mem::take(&mut *(*heap).free_objects.get());
+        for item in objects {
+            dealloc(item as *mut u8, object_layout);
+        }
+        for (index, bucket) in (*heap).free_envs.iter().enumerate() {
+            let layout = env_layout(index + 1);
+            let items = std::mem::take(&mut *bucket.get());
+            for item in items {
+                dealloc(item as *mut u8, layout);
+            }
+        }
+        (*heap).zero.set(Vec::new());
+    }
+}
+
+/// Runs after a realm's fields have been dropped, collecting cycles that
+/// belonged to it and clearing runtime-wide caches.
+pub(crate) struct RealmCleanup;
+
+impl Drop for RealmCleanup {
+    fn drop(&mut self) {
+        run_gc();
+        crate::object::clear_shape_cache();
+        trim_pools();
+    }
+}
+
 /// Heap statistics, the subset of `JSMemoryUsage` that concerns the
 /// collector.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1243,5 +1276,20 @@ mod tests {
         assert_eq!(objects(), before + 2);
         run_gc();
         assert_eq!(objects(), before);
+    }
+
+    #[test]
+    fn dropping_runtime_collects_its_cycles() {
+        let before = stats();
+        {
+            let runtime = crate::Runtime::new().unwrap();
+            runtime
+                .eval("let a = {}; a.self = a; let b = [{}, { a: a }];")
+                .unwrap();
+        }
+        // Realm teardown runs a final collection and releases pooled storage.
+        assert_eq!(stats().objects, before.objects);
+        assert_eq!(stats().environments, before.environments);
+        assert_eq!(stats().heap_bytes, before.heap_bytes);
     }
 }

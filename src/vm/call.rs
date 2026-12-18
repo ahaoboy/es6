@@ -112,6 +112,9 @@ pub(crate) fn call_value_owned(
     } else {
         None
     };
+    if realm.call_depth >= realm.max_call_depth {
+        return Err(realm.range_error("Maximum call stack size exceeded"));
+    }
     let trace = realm.trace_stack;
     if trace {
         super::error::push_call_stack(definition.name.clone());
@@ -124,9 +127,6 @@ pub(crate) fn call_value_owned(
         (this, false)
     };
     let completion = definition.is_async.then(|| realm.promise());
-    if realm.call_depth >= realm.max_call_depth {
-        return Err(realm.range_error("Maximum call stack size exceeded"));
-    }
     realm.call_depth += 1;
     let result = super::run_frame(
         realm,

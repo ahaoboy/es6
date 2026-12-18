@@ -76,9 +76,8 @@ fn clear_timer(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsR
                 true
             }
         });
-        if !removed {
-            // The timer is currently executing; do not reschedule it.
-            realm.cleared_timer_ids.insert(id);
+        if !removed && realm.active_timer == Some(id) {
+            realm.active_timer_cancelled = true;
         }
     }
     Ok(JsValue::Undefined)
@@ -154,13 +153,18 @@ pub(crate) fn run_due(realm: &mut Realm) -> JsResult<bool> {
         return Ok(false);
     };
     let mut timer = realm.timers.remove(index);
-    crate::vm::call_value(
+    realm.active_timer = Some(timer.id);
+    realm.active_timer_cancelled = false;
+    let result = crate::vm::call_value(
         realm,
         timer.callback.clone(),
         JsValue::Undefined,
         &timer.arguments,
-    )?;
-    let cancelled = realm.cleared_timer_ids.remove(&timer.id);
+    );
+    realm.active_timer = None;
+    let cancelled = realm.active_timer_cancelled;
+    realm.active_timer_cancelled = false;
+    result?;
     if let Some(interval) = timer.interval
         && !cancelled
     {

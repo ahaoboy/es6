@@ -108,6 +108,9 @@ fn clear(realm: &mut Realm, this: &JsValue, _arguments: &[JsValue]) -> JsResult<
     let mut data = object.borrow_mut();
     if let ObjectKind::Map(entries) = &mut data.kind {
         entries.clear();
+        if entries.capacity() > 64 {
+            entries.shrink_to_fit();
+        }
     }
     Ok(JsValue::Undefined)
 }

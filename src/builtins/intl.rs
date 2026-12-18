@@ -47,8 +47,6 @@ pub(crate) fn install_date_methods(realm: &mut Realm, prototype: &ObjRef) {
 pub(crate) fn install(realm: &mut Realm) {
     let intl = realm.object();
     let date_time_format_proto = realm.object();
-    intl.borrow_mut().class_name = "Intl";
-    date_time_format_proto.borrow_mut().class_name = "Intl.DateTimeFormat";
     realm.intl_proto = intl.clone();
     realm.intl_date_time_format_proto = date_time_format_proto.clone();
 
@@ -111,7 +109,6 @@ fn date_time_format(
     {
         let mut data_ref = object.borrow_mut();
         data_ref.kind = ObjectKind::IntlDateTimeFormat(Box::new(data));
-        data_ref.class_name = "Intl.DateTimeFormat";
     }
     Ok(JsValue::Object(object))
 }

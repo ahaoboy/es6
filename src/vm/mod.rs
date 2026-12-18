@@ -78,7 +78,7 @@ thread_local! {
     pub(crate) static CALL_STACK: RefCell<Vec<Rc<str>>> = const { RefCell::new(Vec::new()) };
 }
 
-const MAX_POOLED_FRAMES: usize = 512;
+const MAX_POOLED_FRAMES: usize = 128;
 
 #[inline(always)]
 fn take_frame(realm: &mut Realm) -> Option<Box<Frame>> {
@@ -111,11 +111,33 @@ pub fn execute(
     env: EnvRef,
     this: JsValue,
 ) -> JsResult<JsValue> {
+    run_entry(realm, definition, Some(env), this)
+}
+
+/// Run a top-level script, allocating its environment only when closures can
+/// capture a top-level binding.
+pub(crate) fn execute_script(
+    realm: &mut Realm,
+    definition: Rc<FunctionDef>,
+    this: JsValue,
+) -> JsResult<JsValue> {
+    let env = definition
+        .use_env
+        .then(|| crate::value::Env::new(definition.env_size as usize, None));
+    run_entry(realm, definition, env, this)
+}
+
+fn run_entry(
+    realm: &mut Realm,
+    definition: Rc<FunctionDef>,
+    env: Option<EnvRef>,
+    this: JsValue,
+) -> JsResult<JsValue> {
     ERROR_OFFSET.with(|offset| offset.set(None));
     match run_frame(
         realm,
         definition,
-        Some(env),
+        env,
         this,
         false,
         None,

@@ -20,24 +20,24 @@ use crate::value::JsValue;
 
 use super::ObjRef;
 
-type WeakEntries = RefCell<FxHashMap<u64, JsValue>>;
+type WeakEntries = RefCell<FxHashMap<u32, JsValue>>;
 
 thread_local! {
-    static NEXT_KEY_ID: Cell<u64> = const { Cell::new(1) };
+    static NEXT_KEY_ID: Cell<u32> = const { Cell::new(1) };
     /// For each live weak-collection key id, the tables that currently hold
     /// an entry for it. Dead tables are pruned lazily.
-    static KEY_TABLES: RefCell<FxHashMap<u64, Vec<Weak<WeakEntries>>>> =
+    static KEY_TABLES: RefCell<FxHashMap<u32, Vec<Weak<WeakEntries>>>> =
         RefCell::new(FxHashMap::default());
 }
 
 /// Head of a key's record list. Lives in the key object itself and does not
 /// allocate for keys that are never used in a weak collection.
 #[derive(Default)]
-pub struct WeakRefList(Cell<u64>);
+pub struct WeakRefList(Cell<u32>);
 
 impl WeakRefList {
     /// Unique id of this object as a weak key, assigned on first use.
-    pub(crate) fn key_id(&self) -> u64 {
+    pub(crate) fn key_id(&self) -> u32 {
         let id = self.0.get();
         if id != 0 {
             return id;
@@ -70,7 +70,7 @@ impl WeakRefList {
     }
 }
 
-fn trace_key(id: u64, tracer: &mut Tracer) {
+fn trace_key(id: u32, tracer: &mut Tracer) {
     let tables: Vec<Weak<WeakEntries>> = KEY_TABLES.with(|registry| {
         registry
             .borrow()
@@ -89,8 +89,15 @@ fn trace_key(id: u64, tracer: &mut Tracer) {
     }
 }
 
-fn clear_key(id: u64) {
-    let tables = KEY_TABLES.with(|registry| registry.borrow_mut().remove(&id));
+fn clear_key(id: u32) {
+    let tables = KEY_TABLES.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        let tables = registry.remove(&id);
+        if registry.is_empty() {
+            registry.shrink_to_fit();
+        }
+        tables
+    });
     let Some(tables) = tables else {
         return;
     };
@@ -130,14 +137,14 @@ impl WeakTable {
         }
     }
 
-    fn key(key: &ObjRef) -> u64 {
+    fn key(key: &ObjRef) -> u32 {
         key.borrow().weak_refs.key_id()
     }
 
     /// Stable identity of an object used as a weak key. Callers that already
     /// hold a mutable borrow of the key must resolve the id before taking the
     /// borrow and use the `*_id` methods.
-    pub fn object_id(key: &ObjRef) -> u64 {
+    pub fn object_id(key: &ObjRef) -> u32 {
         Self::key(key)
     }
 
@@ -147,7 +154,7 @@ impl WeakTable {
         self.get_id(Self::key(key))
     }
 
-    pub fn get_id(&self, id: u64) -> Option<JsValue> {
+    pub fn get_id(&self, id: u32) -> Option<JsValue> {
         self.entries.borrow().get(&id).cloned()
     }
 
@@ -156,7 +163,7 @@ impl WeakTable {
         self.contains_key_id(Self::key(key))
     }
 
-    pub fn contains_key_id(&self, id: u64) -> bool {
+    pub fn contains_key_id(&self, id: u32) -> bool {
         self.entries.borrow().contains_key(&id)
     }
 
@@ -166,7 +173,7 @@ impl WeakTable {
         self.insert_id(id, value);
     }
 
-    pub fn insert_id(&mut self, id: u64, value: JsValue) {
+    pub fn insert_id(&mut self, id: u32, value: JsValue) {
         if let Some(slot) = self.entries.borrow_mut().get_mut(&id) {
             *slot = value;
             return;
@@ -187,14 +194,14 @@ impl WeakTable {
         self.remove_id(Self::key(key))
     }
 
-    pub fn remove_id(&mut self, id: u64) -> bool {
+    pub fn remove_id(&mut self, id: u32) -> bool {
         self.entries.borrow_mut().remove(&id).is_some()
     }
 }
 
 impl Drop for WeakTable {
     fn drop(&mut self) {
-        let ids: Vec<u64> = self.entries.borrow().keys().copied().collect();
+        let ids: Vec<u32> = self.entries.borrow().keys().copied().collect();
         let identity = Rc::as_ptr(&self.entries);
         if ids.is_empty() {
             return;
@@ -208,6 +215,9 @@ impl Drop for WeakTable {
                         registry.remove(&id);
                     }
                 }
+            }
+            if registry.is_empty() {
+                registry.shrink_to_fit();
             }
         });
     }

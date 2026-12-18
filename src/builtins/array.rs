@@ -124,6 +124,7 @@ fn pop(realm: &mut Realm, this: &JsValue, _arguments: &[JsValue]) -> JsResult<Js
         if let crate::object::ObjectKind::Array(array) = &mut data.kind {
             let value = array.items.pop().flatten().unwrap_or(JsValue::Undefined);
             array.length = array.items.len();
+            array.shrink_if_sparse();
             return Ok(value);
         }
     }
@@ -145,6 +146,7 @@ fn shift(realm: &mut Realm, this: &JsValue, _arguments: &[JsValue]) -> JsResult<
                 array.items.remove(0).unwrap_or(JsValue::Undefined)
             };
             array.length = array.items.len();
+            array.shrink_if_sparse();
             return Ok(value);
         }
     }

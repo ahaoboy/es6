@@ -159,6 +159,7 @@ impl ObjectData {
                 let length = length as usize;
                 if length < data.items.len() {
                     data.items.truncate(length);
+                    data.shrink_if_sparse();
                 } else if length - data.items.len() < crate::coerce::DENSE_LIMIT {
                     // Grow the dense prefix; huge lengths only record holes,
                     // like `set_array_length` (quickjs.c:10360).

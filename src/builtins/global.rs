@@ -1,5 +1,5 @@
 use super::*;
-use crate::value::{Env, JsValue};
+use crate::value::JsValue;
 
 // QuickJS: JS_AddIntrinsicBaseObjects / js_global_* (quickjs.c).
 pub fn install(realm: &mut Realm) {
@@ -60,13 +60,8 @@ fn eval(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<J
         crate::parser::parse(&source).map_err(|error| realm.syntax_error(error.to_string()))?;
     let definition = crate::compiler::compile_program(&program)
         .map_err(|error| realm.syntax_error(error.to_string()))?;
-    let env = Env::new(definition.env_size as usize, None);
-    crate::vm::execute(
-        realm,
-        definition,
-        env,
-        JsValue::Object(realm.global.clone()),
-    )
+    let global = realm.global.clone();
+    crate::vm::execute_script(realm, definition, JsValue::Object(global))
 }
 
 fn print(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {

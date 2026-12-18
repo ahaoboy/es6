@@ -144,18 +144,33 @@ impl Frame {
         }
     }
 
-    /// Drop every reference the frame still holds, for pool reuse.
+    /// Drop every reference the frame still holds, for pool reuse. Large
+    /// operand/local vectors are shrunk so a deep call does not pin memory
+    /// for the lifetime of the runtime.
     pub(crate) fn clear(&mut self) {
         self.stack.clear();
-        self.arguments.clear();
+        if self.stack.capacity() > 64 {
+            self.stack.shrink_to(32);
+        }
+        self.arguments = ArgumentStack::new();
         self.handlers.clear();
+        if self.handlers.capacity() > 8 {
+            self.handlers.shrink_to(4);
+        }
         self.locals.clear();
+        if self.locals.capacity() > 64 {
+            self.locals.shrink_to(16);
+        }
         self.local_frames.clear();
+        if self.local_frames.capacity() > 8 {
+            self.local_frames.shrink_to(4);
+        }
         self.local_offset = 0;
         self.local_size = 0;
         self.env = None;
-        // `definition` is overwritten before the frame runs again; leaving
-        // the Rc in place avoids a thread-local lookup per call.
+        // Release the last function's bytecode graph instead of pinning it
+        // in the frame pool.
+        self.definition = FunctionDef::empty();
         self.this = JsValue::Undefined;
         self.global_this = false;
         self.callee = None;

@@ -254,6 +254,7 @@ pub(crate) fn set_array_items(realm: &mut Realm, object: &Object, items: Vec<JsV
     if let ObjectKind::Array(array) = &mut data.kind {
         array.items = items.into_iter().map(Some).collect();
         array.length = length;
+        array.shrink_if_sparse();
         return;
     }
     drop(data);

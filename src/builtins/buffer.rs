@@ -183,7 +183,7 @@ fn data_view_of(realm: &Realm, value: &JsValue) -> JsResult<(crate::object::ObjR
     let data = {
         let data = reference.borrow();
         match &data.kind {
-            ObjectKind::DataView(view) => Some(view.clone()),
+            ObjectKind::DataView(view) => Some((**view).clone()),
             _ => None,
         }
     };
@@ -406,7 +406,7 @@ fn typed_array_of(realm: &Realm, value: &JsValue) -> JsResult<TypedArrayData> {
     let data = {
         let data = reference.borrow();
         match &data.kind {
-            ObjectKind::TypedArray(data) => Some(data.clone()),
+            ObjectKind::TypedArray(data) => Some((**data).clone()),
             _ => None,
         }
     };

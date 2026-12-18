@@ -34,7 +34,6 @@ fn weak_map(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResu
         prototype: Some(realm.weak_map_proto.clone()),
         kind: ObjectKind::WeakMap(WeakObjectMap::new()),
         extensible: true,
-        class_name: "WeakMap",
         shape: crate::object::empty_shape(),
         is_prototype: false,
     }));
@@ -63,7 +62,6 @@ fn weak_set(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResu
         prototype: Some(realm.weak_set_proto.clone()),
         kind: ObjectKind::WeakSet(WeakObjectSet::new()),
         extensible: true,
-        class_name: "WeakSet",
         shape: crate::object::empty_shape(),
         is_prototype: false,
     }));

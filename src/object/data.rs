@@ -16,6 +16,18 @@ pub struct ArrayData {
     pub length: usize,
 }
 
+impl ArrayData {
+    /// Release excess capacity after an array shrinks substantially.
+    #[inline]
+    pub(crate) fn shrink_if_sparse(&mut self) {
+        let len = self.items.len();
+        let capacity = self.items.capacity();
+        if capacity > 64 && capacity > len.saturating_mul(2) {
+            self.items.shrink_to(len.max(16));
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RegExpData {
     pub source: String,
@@ -342,8 +354,8 @@ pub enum ObjectKind {
         text: crate::string::JsString,
         index: usize,
     },
-    Map(MapMap),
-    Set(SetSet),
+    Map(Box<MapMap>),
+    Set(Box<SetSet>),
     /// Weak collections: entries die with their keys (ES2022 25.3/25.4).
     /// Keys are weak references, so the GC prunes dead entries; values stay
     /// strongly held while the key lives, like QuickJS' weak ref lists.
@@ -351,8 +363,8 @@ pub enum ObjectKind {
     WeakSet(WeakObjectSet),
     Promise(Box<PromiseData>),
     ArrayBuffer(ArrayBufferData),
-    DataView(DataViewData),
-    TypedArray(TypedArrayData),
+    DataView(Box<DataViewData>),
+    TypedArray(Box<TypedArrayData>),
     /// Suspended `async` frame, the equivalent of the QuickJS `JSAsyncFunction`
     /// object that owns the suspended stack (`JSStackFrame.cur_gc_obj`,
     /// quickjs.c:442). Storing it in an object keeps the whole suspended frame
@@ -537,13 +549,13 @@ impl crate::gc::Trace for ObjectKind {
             }
             ObjectKind::ArrayIterator { array, .. } => mark(array, tracer),
             ObjectKind::Map(map) => {
-                for (key, value) in map {
+                for (key, value) in map.iter() {
                     mark(key, tracer);
                     mark(value, tracer);
                 }
             }
             ObjectKind::Set(set) => {
-                for key in set {
+                for key in set.iter() {
                     mark(key, tracer);
                 }
             }

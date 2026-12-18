@@ -9,7 +9,7 @@ use crate::bytecode::FunctionDef;
 use crate::compiler;
 use crate::object::{Function, JsFunction, ObjRef, Object, ObjectData, ObjectKind};
 use crate::parser;
-use crate::value::{Env, EnvRef, JsResult, JsValue};
+use crate::value::{EnvRef, JsResult, JsValue};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -168,8 +168,13 @@ pub struct Realm {
     pub(crate) timers: Vec<crate::modules::timers::TimerEntry>,
     #[cfg(feature = "timers")]
     pub(crate) next_timer_id: u64,
+    /// Timer currently executing its callback, plus whether it was cancelled
+    /// from inside that callback. Bounded state, unlike remembering every
+    /// unknown id passed to `clearTimeout`.
     #[cfg(feature = "timers")]
-    pub(crate) cleared_timer_ids: std::collections::HashSet<u64>,
+    pub(crate) active_timer: Option<u64>,
+    #[cfg(feature = "timers")]
+    pub(crate) active_timer_cancelled: bool,
     /// Lazily created host modules returned by `require()`.
     pub(crate) module_cache: std::collections::HashMap<String, JsValue>,
     /// Number of bytecode calls currently on the native stack. QuickJS keeps
@@ -179,6 +184,8 @@ pub struct Realm {
     /// Whether call-stack names are collected for error traces. Resolved once
     /// so the call path reads a plain field instead of an atomic.
     pub(crate) trace_stack: bool,
+    /// Drops after every other field, collecting cycles left by this realm.
+    _gc_cleanup: crate::gc::RealmCleanup,
 }
 
 impl Realm {
@@ -273,11 +280,14 @@ impl Realm {
             #[cfg(feature = "timers")]
             next_timer_id: 1,
             #[cfg(feature = "timers")]
-            cleared_timer_ids: std::collections::HashSet::new(),
+            active_timer: None,
+            #[cfg(feature = "timers")]
+            active_timer_cancelled: false,
             module_cache: std::collections::HashMap::new(),
             call_depth: 0,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             trace_stack: crate::vm::error::stack_trace_enabled(),
+            _gc_cleanup: crate::gc::RealmCleanup,
         };
         builtins::install(&mut realm);
         realm
@@ -331,7 +341,6 @@ impl Realm {
     pub fn async_frame(&self, frame: Box<crate::vm::Frame>) -> ObjRef {
         let mut data = ObjectData::ordinary(None);
         data.kind = ObjectKind::AsyncFrame(Some(frame));
-        data.class_name = "AsyncFunction";
         allocate(data)
     }
 
@@ -381,7 +390,6 @@ impl Realm {
             prototype: Some(self.object_proto.clone()),
             kind: ObjectKind::Iterator { items, index: 0 },
             extensible: true,
-            class_name: "Iterator",
             shape: crate::object::empty_shape(),
             is_prototype: false,
         });
@@ -402,7 +410,6 @@ impl Realm {
             index: 0,
             entries,
         };
-        data.class_name = "Array Iterator";
         let iterator = allocate(data);
         let next = self.native_function("next", 0, iterator_next);
         iterator
@@ -415,7 +422,6 @@ impl Realm {
     pub fn string_iterator(&self, text: crate::string::JsString) -> ObjRef {
         let mut data = ObjectData::ordinary(Some(self.object_proto.clone()));
         data.kind = ObjectKind::StringIterator { text, index: 0 };
-        data.class_name = "String Iterator";
         let iterator = allocate(data);
         let next = self.native_function("next", 0, iterator_next);
         iterator
@@ -440,7 +446,6 @@ impl Realm {
             arguments,
             state: crate::object::GeneratorState::SuspendedStart,
         }));
-        data.class_name = "Generator";
         allocate(data)
     }
 
@@ -874,9 +879,8 @@ impl Context {
             }
         })?;
         let mut realm = self.realm.borrow_mut();
-        let env = Env::new(definition.env_size as usize, None);
         let global = realm.global.clone();
-        let value = crate::vm::execute(&mut realm, definition, env, JsValue::Object(global))
+        let value = crate::vm::execute_script(&mut realm, definition, JsValue::Object(global))
             .map_err(|value| {
                 let message = crate::vm::display_error(&realm, value.clone());
                 let mut error = Error::from_value(value, message);

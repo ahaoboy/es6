@@ -43,6 +43,14 @@ fn next_shape_id() -> u64 {
     SHAPE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+struct TransitionCache {
+    map: FxHashMap<(u64, PropKey), Rc<Shape>>,
+    /// Approximate bytes held by cached shapes (keys plus their lookup
+    /// index). Bounding this keeps long-running property-name churn from
+    /// retaining an unbounded transition tree.
+    cost: usize,
+}
+
 thread_local! {
     static EMPTY_SHAPE: Rc<Shape> = Rc::new(Shape {
         id: 0,
@@ -52,11 +60,24 @@ thread_local! {
     /// Shape transition interning, the equivalent of QuickJS' shape
     /// transition table. Objects built by the same code path converge on one
     /// shared shape, which keeps inline caches monomorphic.
-    static TRANSITIONS: RefCell<FxHashMap<(u64, PropKey), Rc<Shape>>> =
-        RefCell::new(FxHashMap::default());
+    static TRANSITIONS: RefCell<TransitionCache> = RefCell::new(TransitionCache {
+        map: FxHashMap::default(),
+        cost: 0,
+    });
 }
 
-const TRANSITION_LIMIT: usize = 1 << 16;
+const TRANSITION_LIMIT: usize = 1 << 14;
+const TRANSITION_MEMORY_BUDGET: usize = 2 * 1024 * 1024;
+
+/// Drop the transition cache so the next runtime on this thread starts from
+/// a clean cache and shapes only referenced by the cache are released.
+pub(crate) fn clear_shape_cache() {
+    TRANSITIONS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.map.clear();
+        cache.cost = 0;
+    });
+}
 
 thread_local! {
     /// Cached atom for the hot prototype key, so construction and function
@@ -90,23 +111,29 @@ fn function_shape() -> Rc<Shape> {
 }
 
 fn add_transition(parent: &Rc<Shape>, key: PropKey) -> Rc<Shape> {
-    TRANSITIONS.with(|map| {
-        let mut map = map.borrow_mut();
-        if let Some(child) = map.get(&(parent.id, key.clone())) {
+    TRANSITIONS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(child) = cache.map.get(&(parent.id, key.clone())) {
             return child.clone();
         }
-        if map.len() >= TRANSITION_LIMIT {
-            map.clear();
+        let key_count = parent.keys.len() + 1;
+        let cost = key_count * size_of::<PropKey>() * 2;
+        if cache.map.len() >= TRANSITION_LIMIT
+            || cache.cost.saturating_add(cost) > TRANSITION_MEMORY_BUDGET
+        {
+            cache.map.clear();
+            cache.cost = 0;
         }
         let mut shape = Shape {
             id: next_shape_id(),
-            keys: Vec::with_capacity(parent.keys.len() + 1),
+            keys: Vec::with_capacity(key_count),
             index: OnceCell::new(),
         };
         shape.keys.extend(parent.keys.iter().cloned());
         shape.grow(key.clone());
         let child = Rc::new(shape);
-        map.insert((parent.id, key), child.clone());
+        cache.map.insert((parent.id, key), child.clone());
+        cache.cost = cache.cost.saturating_add(cost);
         child
     })
 }
@@ -521,7 +548,6 @@ pub struct ObjectData {
     pub prototype: Option<ObjRef>,
     pub kind: ObjectKind,
     pub extensible: bool,
-    pub class_name: &'static str,
     /// Set when this object appears in another object's prototype chain.
     /// Structural changes on prototypes invalidate monomorphic property
     /// caches that may have observed them.
@@ -570,7 +596,6 @@ impl ObjectData {
             prototype,
             kind: ObjectKind::Ordinary,
             extensible: true,
-            class_name: "Object",
             is_prototype: false,
         }
     }
@@ -590,7 +615,6 @@ impl ObjectData {
             prototype,
             kind: ObjectKind::Array(ArrayData { items, length }),
             extensible: true,
-            class_name: "Array",
             shape: empty_shape(),
             is_prototype: false,
         }
@@ -610,7 +634,6 @@ impl ObjectData {
             prototype,
             kind: ObjectKind::Ordinary,
             extensible: true,
-            class_name: "Object",
             is_prototype: false,
         }
     }
@@ -645,7 +668,6 @@ impl ObjectData {
             prototype,
             kind: ObjectKind::Function(function),
             extensible: true,
-            class_name: "Function",
             shape: function_shape(),
             is_prototype: false,
         }
@@ -658,7 +680,6 @@ impl ObjectData {
             prototype,
             kind: ObjectKind::BoxedString(value),
             extensible: true,
-            class_name: "String",
             shape: empty_shape(),
             is_prototype: false,
         }
@@ -671,7 +692,6 @@ impl ObjectData {
             prototype,
             kind: ObjectKind::BoxedNumber(value),
             extensible: true,
-            class_name: "Number",
             shape: empty_shape(),
             is_prototype: false,
         }
@@ -684,7 +704,6 @@ impl ObjectData {
             prototype,
             kind: ObjectKind::BoxedBool(value),
             extensible: true,
-            class_name: "Boolean",
             shape: empty_shape(),
             is_prototype: false,
         }
@@ -695,14 +714,13 @@ impl ObjectData {
             props: Vec::new(),
             weak_refs: WeakRefList::default(),
             prototype,
-            kind: ObjectKind::Map(
+            kind: ObjectKind::Map(Box::new(
                 entries
                     .into_iter()
                     .map(|(key, value)| (MapKey(key), value))
                     .collect(),
-            ),
+            )),
             extensible: true,
-            class_name: "Map",
             shape: empty_shape(),
             is_prototype: false,
         }
@@ -720,7 +738,6 @@ impl ObjectData {
                 handled: false,
             })),
             extensible: true,
-            class_name: "Promise",
             shape: empty_shape(),
             is_prototype: false,
         }
@@ -731,9 +748,8 @@ impl ObjectData {
             props: Vec::new(),
             weak_refs: WeakRefList::default(),
             prototype,
-            kind: ObjectKind::Set(values.into_iter().map(MapKey).collect()),
+            kind: ObjectKind::Set(Box::new(values.into_iter().map(MapKey).collect())),
             extensible: true,
-            class_name: "Set",
             shape: empty_shape(),
             is_prototype: false,
         }
@@ -746,7 +762,6 @@ impl ObjectData {
             prototype,
             kind: ObjectKind::Error,
             extensible: true,
-            class_name: "Error",
             shape: empty_shape(),
             is_prototype: false,
         }
@@ -759,7 +774,6 @@ impl ObjectData {
             prototype,
             kind: ObjectKind::ArrayBuffer(ArrayBufferData { bytes }),
             extensible: true,
-            class_name: "ArrayBuffer",
             shape: empty_shape(),
             is_prototype: false,
         }
@@ -776,28 +790,25 @@ impl ObjectData {
             props: Vec::new(),
             weak_refs: WeakRefList::default(),
             prototype,
-            kind: ObjectKind::DataView(DataViewData {
+            kind: ObjectKind::DataView(Box::new(DataViewData {
                 buffer,
                 bytes,
                 byte_offset,
                 byte_length,
-            }),
+            })),
             extensible: true,
-            class_name: "DataView",
             shape: empty_shape(),
             is_prototype: false,
         }
     }
 
     pub fn typed_array(data: TypedArrayData, prototype: Option<ObjRef>) -> Self {
-        let class_name = data.kind.name();
         Self {
             props: Vec::new(),
             weak_refs: WeakRefList::default(),
             prototype,
-            kind: ObjectKind::TypedArray(data),
+            kind: ObjectKind::TypedArray(Box::new(data)),
             extensible: true,
-            class_name,
             shape: empty_shape(),
             is_prototype: false,
         }
@@ -810,7 +821,6 @@ impl ObjectData {
             prototype,
             kind: ObjectKind::Date(value),
             extensible: true,
-            class_name: "Date",
             shape: empty_shape(),
             is_prototype: false,
         }
@@ -823,7 +833,6 @@ impl ObjectData {
             prototype,
             kind: ObjectKind::RegExp(data),
             extensible: true,
-            class_name: "RegExp",
             shape: empty_shape(),
             is_prototype: false,
         }
@@ -920,6 +929,10 @@ impl ObjectData {
         shape.shrink(slot);
         self.shape = Rc::new(shape);
         self.props.remove(slot as usize);
+        if self.props.capacity() > 64 && self.props.capacity() > self.props.len().saturating_mul(2)
+        {
+            self.props.shrink_to(self.props.len().max(8));
+        }
         if self.is_prototype {
             PROTOTYPE_GENERATION.fetch_add(1, Ordering::Relaxed);
         }
