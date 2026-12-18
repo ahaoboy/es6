@@ -91,7 +91,7 @@ Runnable examples:
 ```sh
 cargo run --example fib   # JS fib module + import/export default -> 55
 cargo run --example pkg   # fs/path/os: print ~/package.json name/version or null
-cargo run --release --example bench  # JS fib(20) vs native Rust fib(20)
+cargo run --release --example bench  # JS fib(30) vs native Rust fib(30), 10-run average
 ```
 
 When embedding from a regular binary, `es6::run(f)` executes a closure on the

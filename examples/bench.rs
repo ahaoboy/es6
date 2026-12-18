@@ -19,24 +19,20 @@ const BENCH_SCRIPT: &str = r#"
 import jsFib from "fib_js";
 import rsFib from "fib_rs";
 
-const n = 15;
-const targetMs = 250;
+const n = 30;
+const rounds = 10;
 
 function measure(fn) {
-    fn(n); // warm up
-    let calls = 0;
     let total = 0;
     const start = Date.now();
-    let elapsed = 0;
-    do {
+    for (let i = 0; i < rounds; i++) {
         total += fn(n);
-        calls++;
-        elapsed = Date.now() - start;
-    } while (elapsed < targetMs);
+    }
+    const elapsed = Date.now() - start;
     return {
-        calls,
-        ms: elapsed,
-        ns: elapsed * 1e6 / calls,
+        rounds,
+        totalMs: elapsed,
+        avgMs: elapsed / rounds,
         total
     };
 }
@@ -49,13 +45,13 @@ const js = measure(jsFib);
 const rust = measure(rsFib);
 export default {
     n,
-    jsCalls: js.calls,
-    jsMs: js.ms,
-    jsNs: js.ns,
-    rustCalls: rust.calls,
-    rustMs: rust.ms,
-    rustNs: rust.ns,
-    speedup: js.ns / rust.ns
+    rounds,
+    jsTotalMs: js.totalMs,
+    jsAvgMs: js.avgMs,
+    rustTotalMs: rust.totalMs,
+    rustAvgMs: rust.avgMs,
+    speedup: js.avgMs / rust.avgMs,
+    result: expected
 };
 "#;
 
@@ -103,22 +99,21 @@ fn bench() -> Result<()> {
             .as_object()
             .ok_or_else(|| es6::Error::message("benchmark result is not an object"))?;
         let n = result.get("n").as_number().unwrap_or(0.0);
-        let js_calls = result.get("jsCalls").as_number().unwrap_or(0.0);
-        let js_ms = result.get("jsMs").as_number().unwrap_or(0.0);
-        let js_ns = result.get("jsNs").as_number().unwrap_or(0.0);
-        let rust_calls = result.get("rustCalls").as_number().unwrap_or(0.0);
-        let rust_ms = result.get("rustMs").as_number().unwrap_or(0.0);
-        let rust_ns = result.get("rustNs").as_number().unwrap_or(0.0);
+        let rounds = result.get("rounds").as_number().unwrap_or(0.0);
+        let js_total_ms = result.get("jsTotalMs").as_number().unwrap_or(0.0);
+        let js_avg_ms = result.get("jsAvgMs").as_number().unwrap_or(0.0);
+        let rust_total_ms = result.get("rustTotalMs").as_number().unwrap_or(0.0);
+        let rust_avg_ms = result.get("rustAvgMs").as_number().unwrap_or(0.0);
         let speedup = result.get("speedup").as_number().unwrap_or(0.0);
 
-        println!("fib({}) benchmark", n as u64);
+        println!("fib({}) benchmark ({} rounds)", n as u64, rounds as u64);
         println!(
-            "  JS  : {:>5} calls in {:>4} ms = {:>10.0} ns/call",
-            js_calls as u64, js_ms as u64, js_ns
+            "  JS  : avg {:>9.3} ms/call (total {:>4} ms / {} calls)",
+            js_avg_ms, js_total_ms as u64, rounds as u64
         );
         println!(
-            "  Rust: {:>5} calls in {:>4} ms = {:>10.0} ns/call",
-            rust_calls as u64, rust_ms as u64, rust_ns
+            "  Rust: avg {:>9.3} ms/call (total {:>4} ms / {} calls)",
+            rust_avg_ms, rust_total_ms as u64, rounds as u64
         );
         println!("  Rust is {speedup:.1}x faster");
         Ok(())
