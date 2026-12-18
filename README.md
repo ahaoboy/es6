@@ -60,11 +60,20 @@ exports namespace.
 
 ## Garbage collection
 
-Objects, environments and native data cells are managed by the Boa-derived
-mark-sweep collector in `src/gc`. Handles use `Gc<T>` root accounting; cycles
-are collected by tracing, and `WeakMap`/`WeakSet` entries use ephemeron
-semantics. Allocation triggers collection once the heap crosses an adaptive
-byte threshold, and `Runtime::run_gc` forces a full collection.
+Objects, environments and native data cells use a QuickJS-style reference
+counting collector with cycle removal (`JSGCObjectHeader`, `gc_decref`,
+`gc_scan`, `gc_free_cycles`, `JS_RunGC`) in `src/gc.rs`. Every allocation
+starts with an intrusive header holding its reference count and heap-list
+links; `Gc<T>` handles own a reference, so acyclic garbage is freed
+immediately on the last drop without tracing. Only reference cycles need the
+collector, which subtracts internal references, rescans survivors and frees
+the unreachable remainder. Environment slots live inline in the allocation
+instead of a separate buffer, and `WeakMap`/`WeakSet` entries use per-key
+weak reference lists (`JSWeakRefRecord`) for ephemeron semantics.
+Collections run when the heap crosses an adaptive byte threshold (1.5x the
+live size after each collection), and `Runtime::run_gc` forces a cycle
+collection. A collection that would observe a mutably borrowed cell is
+deferred to the next call or job boundary.
 
 ## Module layout
 
@@ -79,7 +88,7 @@ src/
   vm/         activation records, dispatch loop, call machinery, property
               paths with inline caches, iteration protocol, generators
   object/     object model, exotic payloads, public handles
-  gc/         Boa-derived mark-sweep collector and engine integration
+  gc.rs       QuickJS-style reference counting + cycle collector
   promise.rs  promise reactions, combinator records, job queue
   runtime.rs  Realm, Runtime and Context
   builtins/   one module per constructor/prototype pair
@@ -98,11 +107,6 @@ comparisons with branches, integer arithmetic and assignments, and global
 and property reads with inline caches. Strings are thin reference-counted
 values so every JS value stays at 16 bytes, and the release profile enables
 fat LTO with a single codegen unit.
-
-See [`docs/quickjs-oxide-port.md`](docs/quickjs-oxide-port.md) for the
-comparison with quickjs-oxide's register/8-byte-value core and the staged
-porting plan, and [`docs/quickjs-oxide-commits.md`](docs/quickjs-oxide-commits.md)
-for the commit-by-commit ledger over `38e7ca3..main`.
 
 Additional hot-path work:
 

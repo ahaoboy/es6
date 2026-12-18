@@ -1,9 +1,12 @@
+#![allow(unsafe_code, unsafe_op_in_unsafe_fn)]
+
+use std::cell::{Cell, UnsafeCell};
 use std::fmt;
+use std::ptr;
 use std::rc::Rc;
 
-use crate::gc::{Finalize, Gc, GcRefCell};
-
 use crate::bytecode::FunctionDef;
+use crate::gc::{Gc, GcRefCell, Trace, Tracer};
 use crate::object::{Function, ObjRef, Object, ObjectData};
 use crate::string::JsString;
 
@@ -14,25 +17,51 @@ pub type JsResult<T> = std::result::Result<T, JsValue>;
 
 pub type EnvRef = Gc<Env>;
 
-/// Lexical environment frame. QuickJS represents the same chain with
-/// `JSVarRef`/`JSFunctionBytecode.closure_var` and resolves `(depth, slot)`
-/// references while walking `JSStackFrame.var_refs` (quickjs.c:427).
+/// Lexical environment frame: the captured variables of one scope. QuickJS
+/// allocates a `JSVarRef` per captured variable; here the slots are inline
+/// behind the header, sized to the scope, so a closure environment is a
+/// single exact-size allocation.
+#[repr(C)]
 pub struct Env {
-    /// Captured slots stay inline for the common small closure, avoiding a
-    /// heap buffer per call (`JSVarRef` chains in QuickJS are similarly
-    /// compact).
-    pub slots: GcRefCell<smallvec::SmallVec<[JsValue; 4]>>,
     pub parent: Option<EnvRef>,
+    pub(crate) len: Cell<u32>,
+    /// Slot 0. Slots `1..len` follow inline, so `slots()` is one slice.
+    pub(crate) first: UnsafeCell<JsValue>,
 }
 
 impl Env {
+    /// Environment with `size` slots, all `undefined`.
     pub fn new(size: usize, parent: Option<EnvRef>) -> EnvRef {
-        let mut slots = smallvec::SmallVec::new();
-        slots.resize(size, JsValue::Undefined);
-        Gc::new(Self {
-            slots: GcRefCell::new(slots),
-            parent,
-        })
+        Gc::alloc_env(size, parent)
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.len.get() as usize
+    }
+
+    /// Captured slots in scope order.
+    #[inline(always)]
+    pub fn slots(&self) -> &[JsValue] {
+        // SAFETY: `len` slots starting at `first` are initialized for the
+        // life of the environment; `UnsafeCell` permits shared access.
+        unsafe { std::slice::from_raw_parts(self.first.get(), self.len.get() as usize) }
+    }
+
+    /// Overwrite a slot without a borrow; environments are only written
+    /// through the compiled variable accesses.
+    #[inline(always)]
+    pub(crate) fn set_slot(&self, slot: usize, value: JsValue) {
+        if slot >= self.len() {
+            return;
+        }
+        // SAFETY: `slot` is in range; the old value is released before the
+        // new one is written, so every reference is counted exactly once.
+        unsafe {
+            let target = self.first.get().add(slot);
+            ptr::drop_in_place(target);
+            ptr::write(target, value);
+        }
     }
 
     #[inline(always)]
@@ -44,11 +73,7 @@ impl Env {
                 None => return JsValue::Undefined,
             }
         }
-        env.slots
-            .borrow()
-            .get(slot)
-            .cloned()
-            .unwrap_or(JsValue::Undefined)
+        env.slots().get(slot).cloned().unwrap_or(JsValue::Undefined)
     }
 
     #[inline(always)]
@@ -60,8 +85,19 @@ impl Env {
                 None => return,
             }
         }
-        if let Some(slot) = env.slots.borrow_mut().get_mut(slot) {
-            *slot = value;
+        env.set_slot(slot, value);
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        // The inline slots behind `first` are not part of the type, so they
+        // are released here before `first` and `parent` drop.
+        for slot in 1..self.len() {
+            // SAFETY: slots `1..len` are initialized and not aliased.
+            unsafe {
+                ptr::drop_in_place(self.first.get().add(slot));
+            }
         }
     }
 }
@@ -375,30 +411,21 @@ impl FromJs for Function {
     }
 }
 
-impl Finalize for Env {}
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for Env {
-    crate::gc::custom_trace!(this, mark, {
-        if let Some(parent) = &this.parent {
-            mark(parent);
+unsafe impl Trace for Env {
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        unsafe {
+            self.parent.trace(tracer);
+            self.slots().trace(tracer);
         }
-        for value in this
-            .slots
-            .try_borrow()
-            .iter()
-            .flat_map(|slots| slots.iter())
-        {
-            mark(value);
-        }
-    });
+    }
 }
 
-impl Finalize for JsValue {}
-#[allow(unsafe_code)]
-unsafe impl crate::gc::Trace for JsValue {
-    crate::gc::custom_trace!(this, mark, {
-        if let JsValue::Object(object) = this {
-            mark(object);
+unsafe impl Trace for JsValue {
+    #[inline(always)]
+    unsafe fn trace(&self, tracer: &mut Tracer) {
+        if let JsValue::Object(object) = self {
+            unsafe { object.trace(tracer) }
         }
-    });
+    }
 }

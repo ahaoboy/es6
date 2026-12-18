@@ -420,157 +420,146 @@ pub struct PromiseData {
     pub handled: bool,
 }
 
-impl Finalize for JsFunction {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for JsFunction {
-    crate::gc::custom_trace!(this, mark, {
-        mark(&this.data);
+    crate::gc::custom_trace!(this, mark, tracer, {
+        mark(&this.data, tracer);
         if let Some(env) = &this.env {
-            mark(env);
+            mark(env, tracer);
         }
         if let Some(bound) = &this.bound {
-            mark(bound);
+            mark(bound, tracer);
         }
         if let Some(value) = &this.lexical_this {
-            mark(value);
+            mark(value, tracer);
         }
-        mark(&this.prototype);
+        mark(&this.prototype, tracer);
     });
 }
 
-impl Finalize for BoundFunction {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for BoundFunction {
-    crate::gc::custom_trace!(this, mark, {
-        mark(&this.target);
-        mark(&this.this);
+    crate::gc::custom_trace!(this, mark, tracer, {
+        mark(&this.target, tracer);
+        mark(&this.this, tracer);
         for argument in &this.arguments {
-            mark(argument);
+            mark(argument, tracer);
         }
     });
 }
 
-impl Finalize for ArrayData {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for ArrayData {
-    crate::gc::custom_trace!(this, mark, {
+    crate::gc::custom_trace!(this, mark, tracer, {
         for value in this.items.iter().flatten() {
-            mark(value);
+            mark(value, tracer);
         }
     });
 }
 
-impl Finalize for ArrayBufferData {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for ArrayBufferData {
     crate::gc::empty_trace!();
 }
 
-impl Finalize for DataViewData {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for DataViewData {
-    crate::gc::custom_trace!(this, mark, {
-        mark(&this.buffer);
+    crate::gc::custom_trace!(this, mark, tracer, {
+        mark(&this.buffer, tracer);
     });
 }
 
-impl Finalize for TypedArrayData {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for TypedArrayData {
-    crate::gc::custom_trace!(this, mark, {
-        mark(&this.buffer);
+    crate::gc::custom_trace!(this, mark, tracer, {
+        mark(&this.buffer, tracer);
     });
 }
 
-impl Finalize for GeneratorData {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for GeneratorData {
-    crate::gc::custom_trace!(this, mark, {
-        mark(&*this.function);
-        mark(&this.this);
+    crate::gc::custom_trace!(this, mark, tracer, {
+        mark(&*this.function, tracer);
+        mark(&this.this, tracer);
         for argument in &this.arguments {
-            mark(argument);
+            mark(argument, tracer);
         }
-        mark(&this.state);
+        mark(&this.state, tracer);
     });
 }
 
-impl Finalize for GeneratorState {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for GeneratorState {
-    crate::gc::custom_trace!(this, mark, {
+    crate::gc::custom_trace!(this, mark, tracer, {
         if let GeneratorState::SuspendedYield(frame) = this {
-            mark(&**frame);
+            mark(&**frame, tracer);
         }
     });
 }
 
-impl Finalize for PromiseReaction {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for PromiseReaction {
-    crate::gc::custom_trace!(this, mark, {
+    crate::gc::custom_trace!(this, mark, tracer, {
         if let Some(value) = &this.on_fulfilled {
-            mark(value);
+            mark(value, tracer);
         }
         if let Some(value) = &this.on_rejected {
-            mark(value);
+            mark(value, tracer);
         }
         if let Some(promise) = &this.promise {
-            mark(promise);
+            mark(promise, tracer);
         }
     });
 }
 
-impl Finalize for PromiseData {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for PromiseData {
-    crate::gc::custom_trace!(this, mark, {
-        mark(&this.value);
+    crate::gc::custom_trace!(this, mark, tracer, {
+        mark(&this.value, tracer);
         for reaction in &this.reactions {
-            mark(reaction);
+            mark(reaction, tracer);
         }
     });
 }
 
-impl Finalize for MapKey {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for MapKey {
-    crate::gc::custom_trace!(this, mark, {
-        mark(&this.0);
+    crate::gc::custom_trace!(this, mark, tracer, {
+        mark(&this.0, tracer);
     });
 }
 
-impl Finalize for ObjectKind {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for ObjectKind {
-    crate::gc::custom_trace!(this, mark, {
+    crate::gc::custom_trace!(this, mark, tracer, {
         match this {
-            ObjectKind::Array(data) => mark(data),
-            ObjectKind::Function(function) => mark(&**function),
+            ObjectKind::Array(data) => mark(data, tracer),
+            ObjectKind::Function(function) => mark(&**function, tracer),
             ObjectKind::Iterator { items, .. } => {
                 for value in items {
-                    mark(value);
+                    mark(value, tracer);
                 }
             }
-            ObjectKind::ArrayIterator { array, .. } => mark(array),
+            ObjectKind::ArrayIterator { array, .. } => mark(array, tracer),
             ObjectKind::Map(map) => {
                 for (key, value) in map {
-                    mark(key);
-                    mark(value);
+                    mark(key, tracer);
+                    mark(value, tracer);
                 }
             }
             ObjectKind::Set(set) => {
                 for key in set {
-                    mark(key);
+                    mark(key, tracer);
                 }
             }
-            ObjectKind::WeakMap(map) => mark(map),
-            ObjectKind::WeakSet(set) => mark(set),
-            ObjectKind::Promise(data) => mark(&**data),
-            ObjectKind::DataView(data) => mark(data),
-            ObjectKind::TypedArray(data) => mark(data),
-            ObjectKind::AsyncFrame(Some(frame)) => mark(&**frame),
-            ObjectKind::Generator(data) => mark(data),
+            // Weak entries are traced from their key (`WeakRefList`), never
+            // from the table, so that a value cannot keep its key alive.
+            ObjectKind::WeakMap(_) | ObjectKind::WeakSet(_) => {}
+            ObjectKind::Promise(data) => mark(&**data, tracer),
+            ObjectKind::DataView(data) => mark(data, tracer),
+            ObjectKind::TypedArray(data) => mark(data, tracer),
+            ObjectKind::AsyncFrame(Some(frame)) => mark(&**frame, tracer),
+            ObjectKind::Generator(data) => mark(data, tracer),
             #[cfg(feature = "intl")]
             ObjectKind::IntlDateTimeFormat(_) => {}
             ObjectKind::Ordinary

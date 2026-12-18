@@ -130,10 +130,10 @@ impl Frame {
             return;
         }
         if let Some(env) = &self.env {
-            let slots = env.slots.borrow().len();
+            let slots = env.len();
             for index in 0..simple.min(slots) {
                 if let Some(value) = self.arguments.get(index) {
-                    env.slots.borrow_mut()[index] = value.clone();
+                    env.set_slot(index, value.clone());
                 }
             }
         }
@@ -286,41 +286,39 @@ impl Frame {
     }
 }
 
-impl crate::gc::Finalize for Handler {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for Handler {
-    crate::gc::custom_trace!(this, mark, {
+    crate::gc::custom_trace!(this, mark, tracer, {
         if let Some(env) = &this.env {
-            mark(env);
+            mark(env, tracer);
         }
     });
 }
 
-impl crate::gc::Finalize for Frame {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for Frame {
-    crate::gc::custom_trace!(this, mark, {
+    crate::gc::custom_trace!(this, mark, tracer, {
         if let Some(env) = &this.env {
-            mark(env);
+            mark(env, tracer);
         }
         for value in &this.locals {
-            mark(value);
+            mark(value, tracer);
         }
-        mark(&this.this);
+        mark(&this.this, tracer);
         if let Some(callee) = &this.callee {
-            mark(callee);
+            mark(callee, tracer);
         }
         for value in &this.stack {
-            mark(value);
+            mark(value, tracer);
         }
         for value in &this.arguments {
-            mark(value);
+            mark(value, tracer);
         }
         for handler in &this.handlers {
-            mark(handler);
+            mark(handler, tracer);
         }
         if let Some(completion) = &this.completion {
-            mark(completion);
+            mark(completion, tracer);
         }
     });
 }

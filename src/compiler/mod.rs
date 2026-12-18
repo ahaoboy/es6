@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -20,14 +21,20 @@ struct ScopeFrame {
     /// Names referenced from nested functions of the owning function; a
     /// declaration whose name is present is stored in the environment.
     captured_names: Rc<HashSet<String>>,
+    /// Shared with every lexical frame of one function; set when any of
+    /// them declares a captured binding. Lexical frames are popped before
+    /// `finish` runs, so the flag outlives them and keeps `use_env` true
+    /// for a function whose only captured binding lives in a loop scope.
+    captured_any: Rc<Cell<bool>>,
 }
 
 impl ScopeFrame {
-    fn new(captured_names: Rc<HashSet<String>>) -> Self {
+    fn new(captured_names: Rc<HashSet<String>>, captured_any: Rc<Cell<bool>>) -> Self {
         Self {
             bindings: HashMap::new(),
             size: 0,
             captured_names,
+            captured_any,
         }
     }
 
@@ -46,6 +53,9 @@ impl ScopeFrame {
         }
         let slot = self.size;
         let captured = self.captured_names.contains(name);
+        if captured {
+            self.captured_any.set(true);
+        }
         self.bindings
             .insert(name.to_owned(), Binding { slot, captured });
         self.size += 1;
@@ -173,7 +183,10 @@ impl Compiler {
             span: Span::default(),
             constants: Vec::new(),
             prop_caches: Vec::new(),
-            local_frames: vec![ScopeFrame::new(Rc::new(HashSet::new()))],
+            local_frames: vec![ScopeFrame::new(
+                Rc::new(HashSet::new()),
+                Rc::new(Cell::new(false)),
+            )],
             captured_frames,
             used_captured: false,
             script,
@@ -207,10 +220,7 @@ impl Compiler {
         // by a nested function, or when a nested function itself needs an
         // environment chain link (its `use_env`).
         let use_env = self.used_captured
-            || self
-                .local_frames
-                .iter()
-                .any(|frame| frame.bindings.values().any(|binding| binding.captured))
+            || self.local_frames[0].captured_any.get()
             || self.needs_env_link;
 
         FunctionDef {
@@ -366,7 +376,10 @@ impl Compiler {
     }
 
     fn scope_frame(&self) -> ScopeFrame {
-        ScopeFrame::new(self.local_frames[0].captured_names.clone())
+        ScopeFrame::new(
+            self.local_frames[0].captured_names.clone(),
+            self.local_frames[0].captured_any.clone(),
+        )
     }
 
     fn capture_frames(&self) -> Vec<ScopeFrame> {
@@ -453,7 +466,13 @@ impl Compiler {
         super_allowed: bool,
         is_declaration: bool,
     ) -> Result<Rc<FunctionDef>, ParseError> {
-        let mut child = Compiler::new(false, self.capture_frames(), self.source_name.clone());
+        let mut captured_frames = self.capture_frames();
+        // The child owns its own scope frames: a captured binding in a
+        // parent frame must not turn on the child's environment.
+        for frame in &mut captured_frames {
+            frame.captured_any = Rc::new(Cell::new(false));
+        }
+        let mut child = Compiler::new(false, captured_frames, self.source_name.clone());
         child.local_frames[0].captured_names = Rc::new(
             crate::compiler::helpers::nested_references_body(&function.body),
         );

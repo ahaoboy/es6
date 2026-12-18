@@ -33,6 +33,7 @@ pub(crate) fn call_value_owned(
     this: JsValue,
     arguments: ArgumentStack,
 ) -> JsResult<JsValue> {
+    crate::gc::safe_point();
     // Probe the callee inside the borrow and copy only the fields of the
     // selected path. The common bytecode call therefore does not clone the
     // `JsFunction` handle at all.
@@ -254,7 +255,7 @@ pub(crate) fn copy_this_fields(this: &JsValue, env: &EnvRef, size: usize) {
     };
     for slot in 0..size {
         let value = object.get(&slot.to_string());
-        env.slots.borrow_mut()[slot] = value;
+        env.set_slot(slot, value);
     }
 }
 

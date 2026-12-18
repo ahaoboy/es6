@@ -377,6 +377,7 @@ impl Realm {
     pub fn iterator(&self, items: Vec<JsValue>) -> ObjRef {
         let iterator = allocate(ObjectData {
             props: Default::default(),
+            weak_refs: Default::default(),
             prototype: Some(self.object_proto.clone()),
             kind: ObjectKind::Iterator { items, index: 0 },
             extensible: true,
@@ -708,6 +709,7 @@ impl Realm {
 
     /// QuickJS `JS_ExecutePendingJob` (quickjs.c:2525): run one queued job.
     pub(crate) fn execute_pending_job(&mut self) -> Option<JsResult<()>> {
+        crate::gc::safe_point();
         let job = self.jobs.pop_front()?;
         let result = crate::vm::run_job(self, job);
         Some(result)
@@ -848,7 +850,7 @@ impl Runtime {
 
     /// Run a full cycle collection, like `JS_RunGC` (quickjs.c:7483).
     pub fn run_gc(&self) {
-        crate::gc::run_gc_now();
+        crate::gc::run_gc();
     }
 }
 
@@ -1014,7 +1016,7 @@ impl Context {
 
     /// Run a full cycle collection, like `JS_RunGC` (quickjs.c:7483).
     pub fn run_gc(&self) {
-        crate::gc::run_gc_now();
+        crate::gc::run_gc();
     }
 
     /// Largest JS call depth before `RangeError` (QuickJS `rt->stack_limit`).

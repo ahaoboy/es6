@@ -1,8 +1,8 @@
 //! Weak collections: `WeakMap` and `WeakSet` (ES2022 25.3/25.4).
 //!
-//! Keys are ephemeron keys in Boa's collector: an entry's value is reachable
-//! only while the key is reachable, matching the weak-map semantics QuickJS
-//! implements with its weak reference lists.
+//! Keys are weak: an entry's value is reachable only while the key is
+//! reachable, following QuickJS' weak reference lists (`JSWeakRefRecord`,
+//! quickjs.c:64142).
 
 use crate::gc::{Gc, GcRefCell};
 
@@ -30,6 +30,7 @@ pub fn install(realm: &mut Realm) {
 fn weak_map(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
     let object = Gc::new(GcRefCell::new(ObjectData {
         props: Default::default(),
+        weak_refs: Default::default(),
         prototype: Some(realm.weak_map_proto.clone()),
         kind: ObjectKind::WeakMap(WeakObjectMap::new()),
         extensible: true,
@@ -58,6 +59,7 @@ fn weak_map(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResu
 fn weak_set(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
     let object = Gc::new(GcRefCell::new(ObjectData {
         props: Default::default(),
+        weak_refs: Default::default(),
         prototype: Some(realm.weak_set_proto.clone()),
         kind: ObjectKind::WeakSet(WeakObjectSet::new()),
         extensible: true,
@@ -72,7 +74,7 @@ fn weak_set(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResu
         if let ObjectKind::WeakSet(set) = &mut data.kind {
             for value in values {
                 if let JsValue::Object(key) = value {
-                    set.insert(&key, ());
+                    set.insert(&key, JsValue::Undefined);
                 }
             }
         }
@@ -95,10 +97,7 @@ fn get(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsV
     let key = require_key(realm, &arg(arguments, 0))?;
     let data = object.borrow();
     match &data.kind {
-        ObjectKind::WeakMap(map) => Ok(map
-            .get(&key)
-            .and_then(|entry| entry.value().map(|value| (*value).clone()))
-            .unwrap_or(JsValue::Undefined)),
+        ObjectKind::WeakMap(map) => Ok(map.get(&key).cloned().unwrap_or(JsValue::Undefined)),
         _ => Err(realm.type_error("WeakMap method called on incompatible receiver")),
     }
 }
@@ -168,7 +167,7 @@ fn set_add(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult
     let mut data = object.borrow_mut();
     match &mut data.kind {
         ObjectKind::WeakSet(set) => {
-            set.insert(&key, ());
+            set.insert(&key, JsValue::Undefined);
             drop(data);
             Ok(this.clone())
         }

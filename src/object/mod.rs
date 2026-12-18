@@ -3,7 +3,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::gc::{Finalize, Gc, GcRefCell};
+use crate::gc::{Gc, GcRefCell};
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
@@ -20,8 +20,8 @@ pub type NativeFn = Rc<dyn Fn(&mut Realm, &JsValue, &[JsValue]) -> JsResult<JsVa
 /// `mark_children` (quickjs.c:7255).
 pub type DataFn = Rc<dyn Fn(&mut Realm, &JsValue, &[JsValue], &[JsValue]) -> JsResult<JsValue>>;
 pub type NativeData = Gc<GcRefCell<Vec<JsValue>>>;
-pub type WeakObjectMap = crate::gc::WeakMap<GcRefCell<ObjectData>, JsValue>;
-pub type WeakObjectSet = crate::gc::WeakMap<GcRefCell<ObjectData>, ()>;
+pub type WeakObjectMap = WeakTable;
+pub type WeakObjectSet = WeakTable;
 
 /// Shared object shape, the counterpart of QuickJS `JSShape` (quickjs.c:1102):
 /// an immutable key vector plus a key-to-slot index. Objects with the same
@@ -411,6 +411,17 @@ pub struct ObjectData {
     /// Structural changes on prototypes invalidate monomorphic property
     /// caches that may have observed them.
     pub is_prototype: bool,
+    /// `JSObject.first_weak_ref`: the weak-collection entries that use this
+    /// object as a key. Empty for every other object.
+    pub(crate) weak_refs: WeakRefList,
+}
+
+impl Drop for ObjectData {
+    fn drop(&mut self) {
+        // `reset_weak_ref`: a dying key drops its weak entries, so their
+        // values become collectable.
+        self.weak_refs.reset();
+    }
 }
 
 impl ObjectData {
@@ -440,6 +451,7 @@ impl ObjectData {
         Self {
             shape: empty_shape(),
             props: Vec::with_capacity(capacity),
+            weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Ordinary,
             extensible: true,
@@ -452,6 +464,7 @@ impl ObjectData {
         let length = items.len();
         Self {
             props: Vec::new(),
+            weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Array(ArrayData {
                 items: items.into_iter().map(Some).collect(),
@@ -473,6 +486,7 @@ impl ObjectData {
             // `length` and `name` are defined right after construction; size
             // the map once instead of growing it per insert.
             props: Vec::new(),
+            weak_refs: WeakRefList::default(),
             prototype: None,
             kind: ObjectKind::Function(function),
             extensible: true,
@@ -485,6 +499,7 @@ impl ObjectData {
     pub fn boxed_string(value: JsString, prototype: Option<ObjRef>) -> Self {
         Self {
             props: Vec::new(),
+            weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::BoxedString(value),
             extensible: true,
@@ -497,6 +512,7 @@ impl ObjectData {
     pub fn boxed_number(value: f64, prototype: Option<ObjRef>) -> Self {
         Self {
             props: Vec::new(),
+            weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::BoxedNumber(value),
             extensible: true,
@@ -509,6 +525,7 @@ impl ObjectData {
     pub fn boxed_bool(value: bool, prototype: Option<ObjRef>) -> Self {
         Self {
             props: Vec::new(),
+            weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::BoxedBool(value),
             extensible: true,
@@ -521,6 +538,7 @@ impl ObjectData {
     pub fn map(prototype: Option<ObjRef>, entries: Vec<(JsValue, JsValue)>) -> Self {
         Self {
             props: Vec::new(),
+            weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Map(
                 entries
@@ -538,6 +556,7 @@ impl ObjectData {
     pub fn promise(prototype: Option<ObjRef>) -> Self {
         Self {
             props: Vec::new(),
+            weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Promise(Box::new(PromiseData {
                 state: PromiseState::Pending,
@@ -555,6 +574,7 @@ impl ObjectData {
     pub fn set(prototype: Option<ObjRef>, values: Vec<JsValue>) -> Self {
         Self {
             props: Vec::new(),
+            weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Set(values.into_iter().map(MapKey).collect()),
             extensible: true,
@@ -567,6 +587,7 @@ impl ObjectData {
     pub fn error(prototype: Option<ObjRef>) -> Self {
         Self {
             props: Vec::new(),
+            weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Error,
             extensible: true,
@@ -579,6 +600,7 @@ impl ObjectData {
     pub fn array_buffer(bytes: ByteBuffer, prototype: Option<ObjRef>) -> Self {
         Self {
             props: Vec::new(),
+            weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::ArrayBuffer(ArrayBufferData { bytes }),
             extensible: true,
@@ -597,6 +619,7 @@ impl ObjectData {
     ) -> Self {
         Self {
             props: Vec::new(),
+            weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::DataView(DataViewData {
                 buffer,
@@ -615,6 +638,7 @@ impl ObjectData {
         let class_name = data.kind.name();
         Self {
             props: Vec::new(),
+            weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::TypedArray(data),
             extensible: true,
@@ -627,6 +651,7 @@ impl ObjectData {
     pub fn date(value: f64, prototype: Option<ObjRef>) -> Self {
         Self {
             props: Vec::new(),
+            weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Date(value),
             extensible: true,
@@ -639,6 +664,7 @@ impl ObjectData {
     pub fn regexp(data: Rc<RegExpData>, prototype: Option<ObjRef>) -> Self {
         Self {
             props: Vec::new(),
+            weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::RegExp(data),
             extensible: true,
@@ -983,35 +1009,38 @@ impl ObjectData {
 
 mod data;
 mod property;
+mod weak;
 mod wrappers;
 
 pub use data::*;
+pub use weak::{WeakRefList, WeakTable};
 pub use wrappers::*;
 
-impl Finalize for Property {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for Property {
-    crate::gc::custom_trace!(this, mark, {
-        mark(&this.value);
+    crate::gc::custom_trace!(this, mark, tracer, {
+        mark(&this.value, tracer);
         if let Some(get) = &this.get {
-            mark(&**get);
+            mark(&**get, tracer);
         }
         if let Some(set) = &this.set {
-            mark(&**set);
+            mark(&**set, tracer);
         }
     });
 }
 
-impl Finalize for ObjectData {}
 #[allow(unsafe_code)]
 unsafe impl crate::gc::Trace for ObjectData {
-    crate::gc::custom_trace!(this, mark, {
+    crate::gc::custom_trace!(this, mark, tracer, {
         for property in &this.props {
-            mark(property);
+            mark(property, tracer);
         }
         if let Some(prototype) = &this.prototype {
-            mark(prototype);
+            mark(prototype, tracer);
         }
-        mark(&this.kind);
+        mark(&this.kind, tracer);
+        // Ephemeron values: traced from the key, so an entry never keeps its
+        // own key alive.
+        this.weak_refs.trace(tracer);
     });
 }
