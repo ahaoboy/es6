@@ -1,14 +1,36 @@
-//! Parser helpers: operator tables and target analysis.
+//! Parser helpers: operator tables.
 
 use super::*;
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 pub(super) enum BinaryKind {
     Binary(BinaryOp),
     Logical(LogicalOp),
 }
 
-pub(super) fn binary_operator(token: &Token) -> Option<(u8, BinaryKind)> {
+pub(super) fn assign_operator(punct: Punct) -> Option<AssignOp> {
+    Some(match punct {
+        Punct::Assign => AssignOp::Assign,
+        Punct::AddAssign => AssignOp::Add,
+        Punct::SubAssign => AssignOp::Sub,
+        Punct::MulAssign => AssignOp::Mul,
+        Punct::DivAssign => AssignOp::Div,
+        Punct::ModAssign => AssignOp::Mod,
+        Punct::ExpAssign => AssignOp::Exp,
+        Punct::BitAndAssign => AssignOp::BitAnd,
+        Punct::BitOrAssign => AssignOp::BitOr,
+        Punct::BitXorAssign => AssignOp::BitXor,
+        Punct::ShlAssign => AssignOp::Shl,
+        Punct::ShrAssign => AssignOp::Shr,
+        Punct::UShrAssign => AssignOp::UShr,
+        Punct::AndAssign => AssignOp::And,
+        Punct::OrAssign => AssignOp::Or,
+        Punct::NullishAssign => AssignOp::Nullish,
+        _ => return None,
+    })
+}
+
+pub(super) fn binary_operator(token: &Token, source: &str) -> Option<(u8, BinaryKind)> {
     let result = match &token.kind {
         TokenKind::Punct(punct) => match punct {
             Punct::Nullish => (1, BinaryKind::Logical(LogicalOp::Nullish)),
@@ -36,32 +58,22 @@ pub(super) fn binary_operator(token: &Token) -> Option<(u8, BinaryKind)> {
             Punct::Exp => (12, BinaryKind::Binary(BinaryOp::Exp)),
             _ => return None,
         },
-        TokenKind::Ident(name) if name == "in" => (8, BinaryKind::Binary(BinaryOp::In)),
-        TokenKind::Ident(name) if name == "instanceof" => {
-            (8, BinaryKind::Binary(BinaryOp::InstanceOf))
+        TokenKind::Ident(span) => {
+            let raw = &source[span.start..span.end];
+            let decoded;
+            let name = if raw.contains('\\') {
+                decoded = decode_identifier(raw).ok()?;
+                decoded.as_str()
+            } else {
+                raw
+            };
+            match name {
+                "in" => (8, BinaryKind::Binary(BinaryOp::In)),
+                "instanceof" => (8, BinaryKind::Binary(BinaryOp::InstanceOf)),
+                _ => return None,
+            }
         }
         _ => return None,
     };
     Some(result)
-}
-
-pub(super) fn is_assignment_target(expression: &Expr) -> bool {
-    matches!(
-        expression.kind,
-        ExprKind::Ident(_) | ExprKind::Member { .. } | ExprKind::Array(_) | ExprKind::Object(_)
-    )
-}
-
-pub(super) fn property_name_string(name: &PropertyName) -> String {
-    match name {
-        PropertyName::Ident(value) | PropertyName::String(value) => value.clone(),
-        PropertyName::Number(value) => {
-            if value.fract() == 0.0 {
-                format!("{}", *value as i64)
-            } else {
-                value.to_string()
-            }
-        }
-        PropertyName::Computed(_) => "[computed]".into(),
-    }
 }

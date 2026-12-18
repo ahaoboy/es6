@@ -1,229 +1,192 @@
-//! Free helper functions: name collection, rguments usage analysis,
-//! static-key extraction and operator tables.
+//! Free helper functions: name collection, arguments usage analysis,
+//! static-key extraction and operator tables. All traversals work on the
+//! indexed arena (`Program`) instead of pointer trees.
 
 use std::collections::HashSet;
 
 use super::*;
 
-pub(super) fn pattern_names(pattern: &Pattern) -> Vec<String> {
+pub(super) fn pattern_names(ast: &Program, pattern: PatternId) -> Vec<String> {
     let mut names = Vec::new();
-    collect_pattern_names(pattern, &mut names);
+    collect_pattern_names(ast, pattern, &mut names);
     names
 }
 
-pub(super) fn collect_pattern_names(pattern: &Pattern, names: &mut Vec<String>) {
-    match pattern {
-        Pattern::Ident(name) => names.push(name.clone()),
-        Pattern::Assign { target, .. } => collect_pattern_names(target, names),
+pub(super) fn collect_pattern_names(ast: &Program, pattern: PatternId, names: &mut Vec<String>) {
+    match ast.pattern(pattern) {
+        Pattern::Ident(name) => names.push(ast.str(name).to_owned()),
+        Pattern::Assign { target, .. } => collect_pattern_names(ast, target, names),
         Pattern::Array(elements) => {
-            for element in elements.iter().flatten() {
-                collect_pattern_names(element, names);
+            for element in ast.list(elements) {
+                if *element != NO_NODE {
+                    collect_pattern_names(ast, *element, names);
+                }
             }
         }
         Pattern::Object(properties) => {
-            for property in properties {
-                collect_pattern_names(&property.value, names);
+            for property in ast.list(properties) {
+                collect_pattern_names(ast, ast.object_pattern_property(*property).value, names);
             }
         }
-        Pattern::Rest(inner) => collect_pattern_names(inner, names),
+        Pattern::Rest(inner) => collect_pattern_names(ast, inner, names),
     }
 }
 
-pub(super) fn collect_var_names(statements: &[Stmt]) -> Vec<String> {
+pub(super) fn collect_var_names(ast: &Program, statements: ListId) -> Vec<String> {
     let mut names = Vec::new();
-    collect_var_names_inner(statements, &mut names);
+    collect_var_names_list(ast, statements, &mut names);
     names
 }
 
-pub(super) fn collect_var_names_inner(statements: &[Stmt], names: &mut Vec<String>) {
-    for statement in statements {
-        match &statement.kind {
-            StmtKind::Export(export) => {
-                if let ExportKind::Declaration(declaration) = &export.kind {
-                    collect_var_names_inner(std::slice::from_ref(declaration.as_ref()), names);
-                }
+fn collect_var_names_list(ast: &Program, statements: ListId, names: &mut Vec<String>) {
+    for statement in ast.list(statements) {
+        collect_var_names_stmt(ast, *statement, names);
+    }
+}
+
+fn collect_var_names_stmt(ast: &Program, statement: StmtId, names: &mut Vec<String>) {
+    match ast.stmt_kind(statement) {
+        StmtKind::Export(export) => {
+            if let ExportKind::Declaration(declaration) = export.kind {
+                collect_var_names_stmt(ast, declaration, names);
             }
-            StmtKind::Var(declaration) => {
-                for declarator in &declaration.declarations {
-                    if declaration.kind == VarKind::Var {
-                        collect_pattern_names(&declarator.pattern, names);
-                    }
-                }
-            }
-            StmtKind::Function(function) => {
-                if let Some(name) = &function.name {
-                    names.push(name.clone());
-                }
-            }
-            StmtKind::Block(body) => collect_var_names_inner(body, names),
-            StmtKind::If {
-                consequent,
-                alternate,
-                ..
-            } => {
-                collect_var_names_inner(std::slice::from_ref(consequent.as_ref()), names);
-                if let Some(alternate) = alternate {
-                    collect_var_names_inner(std::slice::from_ref(alternate.as_ref()), names);
-                }
-            }
-            StmtKind::While { body, .. }
-            | StmtKind::DoWhile { body, .. }
-            | StmtKind::Labeled { body, .. } => {
-                collect_var_names_inner(std::slice::from_ref(body.as_ref()), names);
-            }
-            StmtKind::For { init, body, .. } => {
-                if let Some(ForInit::Var(declaration)) = init
-                    && declaration.kind == VarKind::Var
-                {
-                    for declarator in &declaration.declarations {
-                        collect_pattern_names(&declarator.pattern, names);
-                    }
-                }
-                collect_var_names_inner(std::slice::from_ref(body.as_ref()), names);
-            }
-            StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
-                if let ForInit::Var(declaration) = left
-                    && declaration.kind == VarKind::Var
-                {
-                    for declarator in &declaration.declarations {
-                        collect_pattern_names(&declarator.pattern, names);
-                    }
-                }
-                collect_var_names_inner(std::slice::from_ref(body.as_ref()), names);
-            }
-            StmtKind::Try {
-                block,
-                handler,
-                finalizer,
-            } => {
-                collect_var_names_inner(block, names);
-                if let Some(handler) = handler {
-                    collect_var_names_inner(&handler.body, names);
-                }
-                if let Some(finalizer) = finalizer {
-                    collect_var_names_inner(finalizer, names);
-                }
-            }
-            StmtKind::Switch { cases, .. } => {
-                for case in cases {
-                    collect_var_names_inner(&case.body, names);
-                }
-            }
-            _ => {}
         }
+        StmtKind::Var(declaration) => {
+            if declaration.kind == VarKind::Var {
+                for declarator in ast.list(declaration.declarations) {
+                    collect_pattern_names(ast, ast.var_declarator(*declarator).pattern, names);
+                }
+            }
+        }
+        StmtKind::Function(function) => {
+            if let Some(name) = ast.function(function).name {
+                names.push(ast.str(name).to_owned());
+            }
+        }
+        StmtKind::Block(body) => collect_var_names_list(ast, body, names),
+        StmtKind::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            collect_var_names_stmt(ast, consequent, names);
+            if let Some(alternate) = alternate {
+                collect_var_names_stmt(ast, alternate, names);
+            }
+        }
+        StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } | StmtKind::Labeled { body, .. } => {
+            collect_var_names_stmt(ast, body, names)
+        }
+        StmtKind::For { init, body, .. } => {
+            if let Some(ForInit::Var(declaration)) = init
+                && declaration.kind == VarKind::Var
+            {
+                for declarator in ast.list(declaration.declarations) {
+                    collect_pattern_names(ast, ast.var_declarator(*declarator).pattern, names);
+                }
+            }
+            collect_var_names_stmt(ast, body, names);
+        }
+        StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
+            if let ForInit::Var(declaration) = left
+                && declaration.kind == VarKind::Var
+            {
+                for declarator in ast.list(declaration.declarations) {
+                    collect_pattern_names(ast, ast.var_declarator(*declarator).pattern, names);
+                }
+            }
+            collect_var_names_stmt(ast, body, names);
+        }
+        StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            collect_var_names_list(ast, block, names);
+            if let Some(handler) = handler {
+                collect_var_names_list(ast, handler.body, names);
+            }
+            if let Some(finalizer) = finalizer {
+                collect_var_names_list(ast, finalizer, names);
+            }
+        }
+        StmtKind::Switch { cases, .. } => {
+            for case in ast.list(cases) {
+                collect_var_names_list(ast, ast.switch_case(*case).body, names);
+            }
+        }
+        _ => {}
     }
 }
 
 /// Bindings introduced by a declaration, used to populate the exports
 /// namespace of an `export <declaration>` statement.
-pub(super) fn declaration_names(statement: &Stmt) -> Vec<String> {
-    match &statement.kind {
+pub(super) fn declaration_names(ast: &Program, statement: StmtId) -> Vec<String> {
+    match ast.stmt_kind(statement) {
         StmtKind::Var(declaration) => {
             let mut names = Vec::new();
-            for declarator in &declaration.declarations {
-                collect_pattern_names(&declarator.pattern, &mut names);
+            for declarator in ast.list(declaration.declarations) {
+                collect_pattern_names(ast, ast.var_declarator(*declarator).pattern, &mut names);
             }
             names
         }
-        StmtKind::Function(function) => function.name.iter().cloned().collect(),
-        StmtKind::Class(class) => class.name.iter().cloned().collect(),
+        StmtKind::Function(function) => ast
+            .function(function)
+            .name
+            .iter()
+            .map(|name| ast.str(*name).to_owned())
+            .collect(),
+        StmtKind::Class(class) => ast
+            .class(class)
+            .name
+            .iter()
+            .map(|name| ast.str(*name).to_owned())
+            .collect(),
         _ => Vec::new(),
     }
 }
 
-pub(super) fn collect_direct_bindings(statements: &[Stmt]) -> Vec<String> {
+pub(super) fn collect_direct_bindings(ast: &Program, statements: ListId) -> Vec<String> {
     let mut names = Vec::new();
-    for statement in statements {
-        match &statement.kind {
-            StmtKind::Export(export) => {
-                if let ExportKind::Declaration(declaration) = &export.kind {
-                    names.extend(collect_direct_bindings(std::slice::from_ref(
-                        declaration.as_ref(),
-                    )));
-                }
-            }
-            StmtKind::Var(declaration) if declaration.kind != VarKind::Var => {
-                for declarator in &declaration.declarations {
-                    collect_pattern_names(&declarator.pattern, &mut names);
-                }
-            }
-            StmtKind::Function(function) => {
-                if let Some(name) = &function.name {
-                    names.push(name.clone());
-                }
-            }
-            StmtKind::Class(class) => {
-                if let Some(name) = &class.name {
-                    names.push(name.clone());
-                }
-            }
-            StmtKind::Import(import) => {
-                for specifier in &import.specifiers {
-                    names.push(match specifier {
-                        ImportSpecifier::Default(local)
-                        | ImportSpecifier::Namespace(local)
-                        | ImportSpecifier::Named { local, .. } => local.clone(),
-                    });
-                }
-            }
-            _ => {}
-        }
+    for statement in ast.list(statements) {
+        collect_direct_bindings_stmt(ast, *statement, &mut names);
     }
     names
 }
 
-pub(super) fn expression_to_pattern(expression: &Expr) -> Option<Pattern> {
-    match &expression.kind {
-        ExprKind::Ident(name) => Some(Pattern::Ident(name.clone())),
-        ExprKind::Array(elements) => {
-            let mut patterns = Vec::new();
-            for element in elements {
-                match element {
-                    ArrayElement::Hole => patterns.push(None),
-                    ArrayElement::Expr(expression) => {
-                        patterns.push(Some(expression_to_pattern(expression)?));
-                    }
-                    ArrayElement::Spread(expression) => patterns.push(Some(Pattern::Rest(
-                        Box::new(expression_to_pattern(expression)?),
-                    ))),
-                }
+fn collect_direct_bindings_stmt(ast: &Program, statement: StmtId, names: &mut Vec<String>) {
+    match ast.stmt_kind(statement) {
+        StmtKind::Export(export) => {
+            if let ExportKind::Declaration(declaration) = export.kind {
+                collect_direct_bindings_stmt(ast, declaration, names);
             }
-            Some(Pattern::Array(patterns))
         }
-        ExprKind::Object(properties) => {
-            let mut patterns = Vec::new();
-            for property in properties {
-                match property {
-                    ObjectProperty::Shorthand(name) => patterns.push(ObjectPatternProperty {
-                        key: PropertyName::Ident(name.clone()),
-                        value: Pattern::Ident(name.clone()),
-                    }),
-                    ObjectProperty::KeyValue { key, value } => {
-                        patterns.push(ObjectPatternProperty {
-                            key: key.clone(),
-                            value: expression_to_pattern(value)?,
-                        });
-                    }
-                    ObjectProperty::Spread(expression) => {
-                        patterns.push(ObjectPatternProperty {
-                            key: PropertyName::Ident("...".into()),
-                            value: expression_to_pattern(expression)?,
-                        });
-                    }
-                    ObjectProperty::Method { .. } => return None,
-                }
+        StmtKind::Var(declaration) if declaration.kind != VarKind::Var => {
+            for declarator in ast.list(declaration.declarations) {
+                collect_pattern_names(ast, ast.var_declarator(*declarator).pattern, names);
             }
-            Some(Pattern::Object(patterns))
         }
-        ExprKind::Assign {
-            op: AssignOp::Assign,
-            target,
-            value,
-        } => Some(Pattern::Assign {
-            target: Box::new(expression_to_pattern(target)?),
-            default: value.clone(),
-        }),
-        _ => None,
+        StmtKind::Function(function) => {
+            if let Some(name) = ast.function(function).name {
+                names.push(ast.str(name).to_owned());
+            }
+        }
+        StmtKind::Class(class) => {
+            if let Some(name) = ast.class(class).name {
+                names.push(ast.str(name).to_owned());
+            }
+        }
+        StmtKind::Import(import) => {
+            for specifier in ast.list(import.specifiers) {
+                let local = match ast.import_specifier(*specifier) {
+                    ImportSpecifier::Default(local)
+                    | ImportSpecifier::Namespace(local)
+                    | ImportSpecifier::Named { local, .. } => local,
+                };
+                names.push(ast.str(local).to_owned());
+            }
+        }
+        _ => {}
     }
 }
 
@@ -321,57 +284,73 @@ pub(super) fn assign_binary_op(op: AssignOp) -> Op {
     }
 }
 
-pub(super) fn has_use_strict(statements: &[Stmt]) -> bool {
+pub(super) fn has_use_strict(ast: &Program, statements: ListId) -> bool {
     matches!(
-        statements.first().map(|statement| &statement.kind),
-        Some(StmtKind::Expr(Expr {
-            kind: ExprKind::Literal(Literal::String(value)),
-            ..
-        })) if value == "use strict"
+        ast.list(statements).first().map(|statement| ast.stmt_kind(*statement)),
+        Some(StmtKind::Expr(expression))
+            if matches!(
+                ast.expr_kind(expression),
+                ExprKind::Literal(Literal::String(value)) if ast.str(value) == "use strict"
+            )
     )
 }
 
 /// True when the function body can observe its own `arguments` binding.
 /// Nested non-arrow functions have their own binding and are skipped; arrows
 /// capture the enclosing one and are traversed.
-pub(super) fn function_uses_arguments(function: &Function) -> bool {
-    match &function.body {
-        FunctionBody::Block(statements) => statements.iter().any(uses_arguments_stmt),
-        FunctionBody::Expr(expression) => uses_arguments_expr(expression),
+pub(super) fn function_uses_arguments(ast: &Program, function: FunctionId) -> bool {
+    function_body_uses_arguments(ast, ast.function(function).body)
+}
+
+pub(super) fn function_body_uses_arguments(ast: &Program, body: FunctionBody) -> bool {
+    match body {
+        FunctionBody::Block(statements) => ast
+            .list(statements)
+            .iter()
+            .any(|statement| uses_arguments_stmt(ast, *statement)),
+        FunctionBody::Expr(expression) => uses_arguments_expr(ast, expression),
     }
 }
 
-pub(super) fn uses_arguments_stmt(statement: &Stmt) -> bool {
-    match &statement.kind {
+pub(super) fn uses_arguments_stmt(ast: &Program, statement: StmtId) -> bool {
+    match ast.stmt_kind(statement) {
         StmtKind::Empty
         | StmtKind::Break(_)
         | StmtKind::Continue(_)
         | StmtKind::Debugger
         | StmtKind::Import(_) => false,
-        StmtKind::Export(export) => match &export.kind {
-            ExportKind::Default(expression) => uses_arguments_expr(expression),
-            ExportKind::Declaration(statement) => uses_arguments_stmt(statement),
+        StmtKind::Export(export) => match export.kind {
+            ExportKind::Default(expression) => uses_arguments_expr(ast, expression),
+            ExportKind::Declaration(statement) => uses_arguments_stmt(ast, statement),
             ExportKind::Named(_) | ExportKind::All { .. } => false,
         },
-        StmtKind::Expr(expression) | StmtKind::Throw(expression) => uses_arguments_expr(expression),
-        StmtKind::Block(statements) => statements.iter().any(uses_arguments_stmt),
-        StmtKind::Var(declaration) => declaration.declarations.iter().any(|declarator| {
-            declarator.init.as_ref().is_some_and(uses_arguments_expr)
-                || uses_arguments_pattern(&declarator.pattern)
+        StmtKind::Expr(expression) | StmtKind::Throw(expression) => {
+            uses_arguments_expr(ast, expression)
+        }
+        StmtKind::Block(statements) => ast
+            .list(statements)
+            .iter()
+            .any(|statement| uses_arguments_stmt(ast, *statement)),
+        StmtKind::Var(declaration) => ast.list(declaration.declarations).iter().any(|declarator| {
+            let declarator = ast.var_declarator(*declarator);
+            declarator.init.is_some_and(|init| uses_arguments_expr(ast, init))
+                || uses_arguments_pattern(ast, declarator.pattern)
         }),
-        StmtKind::Function(function) => function.is_arrow && function_uses_arguments(function),
-        StmtKind::Class(class) => uses_arguments_class(class),
+        StmtKind::Function(function) => {
+            ast.function(function).is_arrow && function_uses_arguments(ast, function)
+        }
+        StmtKind::Class(class) => uses_arguments_class(ast, class),
         StmtKind::If {
             test,
             consequent,
             alternate,
         } => {
-            uses_arguments_expr(test)
-                || uses_arguments_stmt(consequent)
-                || alternate.as_deref().is_some_and(uses_arguments_stmt)
+            uses_arguments_expr(ast, test)
+                || uses_arguments_stmt(ast, consequent)
+                || alternate.is_some_and(|alternate| uses_arguments_stmt(ast, alternate))
         }
         StmtKind::While { test, body } | StmtKind::DoWhile { test, body } => {
-            uses_arguments_expr(test) || uses_arguments_stmt(body)
+            uses_arguments_expr(ast, test) || uses_arguments_stmt(ast, body)
         }
         StmtKind::For {
             init,
@@ -379,180 +358,236 @@ pub(super) fn uses_arguments_stmt(statement: &Stmt) -> bool {
             update,
             body,
         } => {
-            init.as_ref().is_some_and(uses_arguments_for_init)
-                || test.as_ref().is_some_and(uses_arguments_expr)
-                || update.as_ref().is_some_and(uses_arguments_expr)
-                || uses_arguments_stmt(body)
+            init.is_some_and(|init| uses_arguments_for_init(ast, init))
+                || test.is_some_and(|test| uses_arguments_expr(ast, test))
+                || update.is_some_and(|update| uses_arguments_expr(ast, update))
+                || uses_arguments_stmt(ast, body)
         }
         StmtKind::ForIn { left, right, body } | StmtKind::ForOf { left, right, body } => {
-            uses_arguments_for_init(left) || uses_arguments_expr(right) || uses_arguments_stmt(body)
+            uses_arguments_for_init(ast, left)
+                || uses_arguments_expr(ast, right)
+                || uses_arguments_stmt(ast, body)
         }
-        StmtKind::Return(expression) => expression.as_ref().is_some_and(uses_arguments_expr),
+        StmtKind::Return(expression) => {
+            expression.is_some_and(|expression| uses_arguments_expr(ast, expression))
+        }
         StmtKind::Try {
             block,
             handler,
             finalizer,
         } => {
-            block.iter().any(uses_arguments_stmt)
-                || handler.as_ref().is_some_and(|handler| {
-                    handler.param.as_ref().is_some_and(uses_arguments_pattern)
-                        || handler.body.iter().any(uses_arguments_stmt)
+            ast.list(block)
+                .iter()
+                .any(|statement| uses_arguments_stmt(ast, *statement))
+                || handler.is_some_and(|handler| {
+                    handler
+                        .param
+                        .is_some_and(|param| uses_arguments_pattern(ast, param))
+                        || ast
+                            .list(handler.body)
+                            .iter()
+                            .any(|statement| uses_arguments_stmt(ast, *statement))
                 })
-                || finalizer
-                    .as_ref()
-                    .is_some_and(|statements| statements.iter().any(uses_arguments_stmt))
+                || finalizer.is_some_and(|finalizer| {
+                    ast.list(finalizer)
+                        .iter()
+                        .any(|statement| uses_arguments_stmt(ast, *statement))
+                })
         }
         StmtKind::Switch {
             discriminant,
             cases,
         } => {
-            uses_arguments_expr(discriminant)
-                || cases.iter().any(|case| {
-                    case.test.as_ref().is_some_and(uses_arguments_expr)
-                        || case.body.iter().any(uses_arguments_stmt)
+            uses_arguments_expr(ast, discriminant)
+                || ast.list(cases).iter().any(|case| {
+                    let case = ast.switch_case(*case);
+                    case.test.is_some_and(|test| uses_arguments_expr(ast, test))
+                        || ast
+                            .list(case.body)
+                            .iter()
+                            .any(|statement| uses_arguments_stmt(ast, *statement))
                 })
         }
-        StmtKind::Labeled { body, .. } => uses_arguments_stmt(body),
+        StmtKind::Labeled { body, .. } => uses_arguments_stmt(ast, body),
     }
 }
 
-pub(super) fn uses_arguments_for_init(init: &ForInit) -> bool {
+pub(super) fn uses_arguments_for_init(ast: &Program, init: ForInit) -> bool {
     match init {
-        ForInit::Var(declaration) => declaration.declarations.iter().any(|declarator| {
-            declarator.init.as_ref().is_some_and(uses_arguments_expr)
-                || uses_arguments_pattern(&declarator.pattern)
+        ForInit::Var(declaration) => ast.list(declaration.declarations).iter().any(|declarator| {
+            let declarator = ast.var_declarator(*declarator);
+            declarator.init.is_some_and(|init| uses_arguments_expr(ast, init))
+                || uses_arguments_pattern(ast, declarator.pattern)
         }),
-        ForInit::Expr(expression) => uses_arguments_expr(expression),
+        ForInit::Expr(expression) => uses_arguments_expr(ast, expression),
     }
 }
 
-pub(super) fn uses_arguments_pattern(pattern: &Pattern) -> bool {
-    match pattern {
+pub(super) fn uses_arguments_pattern(ast: &Program, pattern: PatternId) -> bool {
+    match ast.pattern(pattern) {
         Pattern::Ident(_) => false,
-        Pattern::Array(elements) => elements.iter().flatten().any(uses_arguments_pattern),
-        Pattern::Object(properties) => properties.iter().any(|property| {
-            matches!(&property.key, PropertyName::Computed(expression) if uses_arguments_expr(expression))
-                || uses_arguments_pattern(&property.value)
+        Pattern::Array(elements) => ast.list(elements).iter().any(|element| {
+            *element != NO_NODE && uses_arguments_pattern(ast, *element)
         }),
-        Pattern::Rest(inner) => uses_arguments_pattern(inner),
+        Pattern::Object(properties) => ast.list(properties).iter().any(|property| {
+            let property = ast.object_pattern_property(*property);
+            matches!(property.key, PropertyName::Computed(expression) if uses_arguments_expr(ast, expression))
+                || uses_arguments_pattern(ast, property.value)
+        }),
+        Pattern::Rest(inner) => uses_arguments_pattern(ast, inner),
         Pattern::Assign { target, default } => {
-            uses_arguments_pattern(target) || uses_arguments_expr(default)
+            uses_arguments_pattern(ast, target) || uses_arguments_expr(ast, default)
         }
     }
 }
 
-pub(super) fn uses_arguments_class(class: &ClassDecl) -> bool {
-    class.super_class.as_deref().is_some_and(uses_arguments_expr)
-        || class.elements.iter().any(|element| {
-            matches!(&element.key, PropertyName::Computed(expression) if uses_arguments_expr(expression))
+pub(super) fn uses_arguments_class(ast: &Program, class: ClassId) -> bool {
+    let class = ast.class(class);
+    class.super_class.is_some_and(|super_class| uses_arguments_expr(ast, super_class))
+        || ast.list(class.elements).iter().any(|element| {
+            matches!(
+                ast.class_element(*element).key,
+                PropertyName::Computed(expression) if uses_arguments_expr(ast, expression)
+            )
         })
 }
 
-pub(super) fn uses_arguments_expr(expression: &Expr) -> bool {
-    match &expression.kind {
-        ExprKind::Ident(name) => name == "arguments",
+pub(super) fn uses_arguments_expr(ast: &Program, expression: ExprId) -> bool {
+    match ast.expr_kind(expression) {
+        ExprKind::Ident(name) => ast.str(name) == "arguments",
         ExprKind::Literal(_) | ExprKind::This => false,
-        ExprKind::Array(elements) => elements.iter().any(|element| match element {
-            ArrayElement::Hole => false,
-            ArrayElement::Expr(expression) | ArrayElement::Spread(expression) => {
-                uses_arguments_expr(expression)
+        ExprKind::Array(elements) => ast.list(elements).iter().any(|element| {
+            match unpack_array_element(*element) {
+                ArrayElement::Hole => false,
+                ArrayElement::Expr(expression) | ArrayElement::Spread(expression) => {
+                    uses_arguments_expr(ast, expression)
+                }
             }
         }),
-        ExprKind::Object(properties) => properties.iter().any(|property| match property {
-            ObjectProperty::KeyValue { key, value } => {
-                matches!(key, PropertyName::Computed(expression) if uses_arguments_expr(expression))
-                    || uses_arguments_expr(value)
+        ExprKind::Object(properties) => ast.list(properties).iter().any(|property| {
+            match ast.object_property(*property) {
+                ObjectProperty::KeyValue { key, value } => {
+                    matches!(key, PropertyName::Computed(expression) if uses_arguments_expr(ast, expression))
+                        || uses_arguments_expr(ast, value)
+                }
+                ObjectProperty::Shorthand(name) => ast.str(name) == "arguments",
+                ObjectProperty::Method { key, function, .. } => {
+                    (matches!(key, PropertyName::Computed(expression) if uses_arguments_expr(ast, expression)))
+                        || (ast.function(function).is_arrow && function_uses_arguments(ast, function))
+                }
+                ObjectProperty::Spread(expression) => uses_arguments_expr(ast, expression),
             }
-            ObjectProperty::Shorthand(name) => name == "arguments",
-            ObjectProperty::Method { key, function, .. } => {
-                (matches!(key, PropertyName::Computed(expression) if uses_arguments_expr(expression)))
-                    || (function.is_arrow && function_uses_arguments(function))
-            }
-            ObjectProperty::Spread(expression) => uses_arguments_expr(expression),
         }),
-        ExprKind::Function(function) => function.is_arrow && function_uses_arguments(function),
-        ExprKind::Arrow(function) => function_uses_arguments(function),
-        ExprKind::Class(class) => uses_arguments_class(class),
+        ExprKind::Function(function) => {
+            ast.function(function).is_arrow && function_uses_arguments(ast, function)
+        }
+        ExprKind::Arrow(function) => function_uses_arguments(ast, function),
+        ExprKind::Class(class) => uses_arguments_class(ast, class),
         ExprKind::Unary { argument, .. }
         | ExprKind::Update { argument, .. }
         | ExprKind::Spread(argument)
-        | ExprKind::Await(argument) => uses_arguments_expr(argument),
+        | ExprKind::Await(argument) => uses_arguments_expr(ast, argument),
         ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-            uses_arguments_expr(left) || uses_arguments_expr(right)
+            uses_arguments_expr(ast, left) || uses_arguments_expr(ast, right)
         }
         ExprKind::Assign { target, value, .. } => {
-            uses_arguments_expr(target) || uses_arguments_expr(value)
+            uses_arguments_expr(ast, target) || uses_arguments_expr(ast, value)
         }
         ExprKind::Conditional {
             test,
             consequent,
             alternate,
         } => {
-            uses_arguments_expr(test)
-                || uses_arguments_expr(consequent)
-                || uses_arguments_expr(alternate)
+            uses_arguments_expr(ast, test)
+                || uses_arguments_expr(ast, consequent)
+                || uses_arguments_expr(ast, alternate)
         }
-        ExprKind::Sequence(expressions) => expressions.iter().any(uses_arguments_expr),
+        ExprKind::Sequence(expressions) => ast
+            .list(expressions)
+            .iter()
+            .any(|expression| uses_arguments_expr(ast, *expression)),
         ExprKind::Member {
             object, property, ..
         } => {
-            uses_arguments_expr(object)
-                || matches!(property, MemberProperty::Computed(index) if uses_arguments_expr(index))
+            uses_arguments_expr(ast, object)
+                || matches!(property, MemberProperty::Computed(index) if uses_arguments_expr(ast, index))
         }
         ExprKind::Call {
             callee, arguments, ..
         }
         | ExprKind::New { callee, arguments } => {
-            uses_arguments_expr(callee)
-                || arguments.iter().any(|argument| match argument {
-                    Argument::Expr(expression) | Argument::Spread(expression) => {
-                        uses_arguments_expr(expression)
+            uses_arguments_expr(ast, callee)
+                || ast.list(arguments).iter().any(|argument| {
+                    match unpack_argument(*argument) {
+                        Argument::Expr(expression) | Argument::Spread(expression) => {
+                            uses_arguments_expr(ast, expression)
+                        }
                     }
                 })
         }
-        ExprKind::Template { expressions, .. } => expressions.iter().any(uses_arguments_expr),
+        ExprKind::Template { expressions, .. } => ast
+            .list(expressions)
+            .iter()
+            .any(|expression| uses_arguments_expr(ast, *expression)),
         ExprKind::TaggedTemplate {
-            tag, expressions, ..
-        } => uses_arguments_expr(tag) || expressions.iter().any(uses_arguments_expr),
-        ExprKind::Yield(expression) => expression.as_deref().is_some_and(uses_arguments_expr),
-        ExprKind::YieldStar(expression) => uses_arguments_expr(expression),
+            tag,
+            expressions,
+            ..
+        } => {
+            uses_arguments_expr(ast, tag)
+                || ast
+                    .list(expressions)
+                    .iter()
+                    .any(|expression| uses_arguments_expr(ast, *expression))
+        }
+        ExprKind::Yield(expression) => {
+            expression.is_some_and(|expression| uses_arguments_expr(ast, expression))
+        }
+        ExprKind::YieldStar(expression) => uses_arguments_expr(ast, expression),
     }
 }
 
 /// Whether evaluating `expression` may reassign locals or invoke user code
 /// that could change the object/index variables of a fused indexed store.
-pub(super) fn expr_is_stable(expression: &Expr) -> bool {
-    match &expression.kind {
+pub(super) fn expr_is_stable(ast: &Program, expression: ExprId) -> bool {
+    match ast.expr_kind(expression) {
         ExprKind::Literal(_) | ExprKind::Ident(_) | ExprKind::This => true,
-        ExprKind::Unary { argument, .. } => expr_is_stable(argument),
+        ExprKind::Unary { argument, .. } => expr_is_stable(ast, argument),
         ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-            expr_is_stable(left) && expr_is_stable(right)
+            expr_is_stable(ast, left) && expr_is_stable(ast, right)
         }
         ExprKind::Conditional {
             test,
             consequent,
             alternate,
-        } => expr_is_stable(test) && expr_is_stable(consequent) && expr_is_stable(alternate),
-        ExprKind::Sequence(expressions) => expressions.iter().all(expr_is_stable),
-        ExprKind::Array(elements) => elements.iter().all(|element| match element {
-            ArrayElement::Hole => true,
-            ArrayElement::Expr(expression) => expr_is_stable(expression),
-            ArrayElement::Spread(_) => false,
-        }),
-        ExprKind::Object(properties) => properties.iter().all(|property| match property {
-            ObjectProperty::KeyValue { key, value } => {
-                !matches!(key, PropertyName::Computed(_)) && expr_is_stable(value)
+        } => expr_is_stable(ast, test) && expr_is_stable(ast, consequent) && expr_is_stable(ast, alternate),
+        ExprKind::Sequence(expressions) => ast
+            .list(expressions)
+            .iter()
+            .all(|expression| expr_is_stable(ast, *expression)),
+        ExprKind::Array(elements) => ast.list(elements).iter().all(|element| {
+            match unpack_array_element(*element) {
+                ArrayElement::Hole => true,
+                ArrayElement::Expr(expression) => expr_is_stable(ast, expression),
+                ArrayElement::Spread(_) => false,
             }
-            ObjectProperty::Shorthand(_) => true,
-            ObjectProperty::Spread(_) | ObjectProperty::Method { .. } => false,
+        }),
+        ExprKind::Object(properties) => ast.list(properties).iter().all(|property| {
+            match ast.object_property(*property) {
+                ObjectProperty::KeyValue { key, value } => {
+                    !matches!(key, PropertyName::Computed(_)) && expr_is_stable(ast, value)
+                }
+                ObjectProperty::Shorthand(_) => true,
+                ObjectProperty::Spread(_) | ObjectProperty::Method { .. } => false,
+            }
         }),
         ExprKind::Member {
             object, property, ..
         } => {
-            expr_is_stable(object)
+            expr_is_stable(ast, object)
                 && match property {
                     MemberProperty::Ident(_) => true,
-                    MemberProperty::Computed(index) => expr_is_stable(index),
+                    MemberProperty::Computed(index) => expr_is_stable(ast, index),
                 }
         }
         ExprKind::Assign { .. }
@@ -571,10 +606,10 @@ pub(super) fn expr_is_stable(expression: &Expr) -> bool {
     }
 }
 
-pub(super) fn static_property_name(name: &PropertyName) -> Option<String> {
+pub(super) fn static_property_name(ast: &Program, name: PropertyName) -> Option<String> {
     match name {
-        PropertyName::Ident(value) | PropertyName::String(value) => Some(value.clone()),
-        PropertyName::Number(value) => Some(format_number(*value)),
+        PropertyName::Ident(value) | PropertyName::String(value) => Some(ast.str(value).to_owned()),
+        PropertyName::Number(value) => Some(format_number(value)),
         PropertyName::Computed(_) => None,
     }
 }
@@ -595,49 +630,49 @@ pub(super) fn format_number(value: f64) -> String {
 /// quickjs.c:35111). The scan over-approximates shadowing in the safe
 /// direction: a binding placed in the environment still behaves correctly,
 /// only the flat fast path is lost.
-pub(super) fn nested_references(statements: &[Stmt]) -> HashSet<String> {
+pub(super) fn nested_references(ast: &Program, statements: ListId) -> HashSet<String> {
     let mut names = HashSet::new();
-    scan_refs_statements(statements, false, &mut names);
+    scan_refs_statements(ast, statements, false, &mut names);
     names
 }
 
-pub(super) fn nested_references_body(body: &FunctionBody) -> HashSet<String> {
+pub(super) fn nested_references_body(ast: &Program, body: FunctionBody) -> HashSet<String> {
     let mut names = HashSet::new();
     match body {
-        FunctionBody::Block(statements) => scan_refs_statements(statements, false, &mut names),
-        FunctionBody::Expr(expression) => scan_refs_expression(expression, false, &mut names),
+        FunctionBody::Block(statements) => scan_refs_statements(ast, statements, false, &mut names),
+        FunctionBody::Expr(expression) => scan_refs_expression(ast, expression, false, &mut names),
     }
     names
 }
 
-fn scan_refs_statements(statements: &[Stmt], nested: bool, names: &mut HashSet<String>) {
-    for statement in statements {
-        scan_refs_statement(statement, nested, names);
+fn scan_refs_statements(ast: &Program, statements: ListId, nested: bool, names: &mut HashSet<String>) {
+    for statement in ast.list(statements) {
+        scan_refs_statement(ast, *statement, nested, names);
     }
 }
 
-fn scan_refs_statement(statement: &Stmt, nested: bool, names: &mut HashSet<String>) {
-    match &statement.kind {
+fn scan_refs_statement(ast: &Program, statement: StmtId, nested: bool, names: &mut HashSet<String>) {
+    match ast.stmt_kind(statement) {
         StmtKind::Empty
         | StmtKind::Break(_)
         | StmtKind::Continue(_)
         | StmtKind::Debugger
         | StmtKind::Import(_) => {}
         StmtKind::Expr(expression) | StmtKind::Throw(expression) => {
-            scan_refs_expression(expression, nested, names);
+            scan_refs_expression(ast, expression, nested, names);
         }
         StmtKind::Return(expression) => {
             if let Some(expression) = expression {
-                scan_refs_expression(expression, nested, names);
+                scan_refs_expression(ast, expression, nested, names);
             }
         }
-        StmtKind::Block(statements) => scan_refs_statements(statements, nested, names),
-        StmtKind::Var(declaration) => scan_refs_declaration(declaration, nested, names),
-        StmtKind::Function(function) => scan_refs_function(function, names),
-        StmtKind::Class(class) => scan_refs_class(class, names),
-        StmtKind::Export(export) => match &export.kind {
-            ExportKind::Default(expression) => scan_refs_expression(expression, nested, names),
-            ExportKind::Declaration(statement) => scan_refs_statement(statement, nested, names),
+        StmtKind::Block(statements) => scan_refs_statements(ast, statements, nested, names),
+        StmtKind::Var(declaration) => scan_refs_declaration(ast, declaration, nested, names),
+        StmtKind::Function(function) => scan_refs_function(ast, function, names),
+        StmtKind::Class(class) => scan_refs_class(ast, class, names),
+        StmtKind::Export(export) => match export.kind {
+            ExportKind::Default(expression) => scan_refs_expression(ast, expression, nested, names),
+            ExportKind::Declaration(statement) => scan_refs_statement(ast, statement, nested, names),
             ExportKind::Named(_) | ExportKind::All { .. } => {}
         },
         StmtKind::If {
@@ -645,19 +680,19 @@ fn scan_refs_statement(statement: &Stmt, nested: bool, names: &mut HashSet<Strin
             consequent,
             alternate,
         } => {
-            scan_refs_expression(test, nested, names);
-            scan_refs_statement(consequent, nested, names);
+            scan_refs_expression(ast, test, nested, names);
+            scan_refs_statement(ast, consequent, nested, names);
             if let Some(alternate) = alternate {
-                scan_refs_statement(alternate, nested, names);
+                scan_refs_statement(ast, alternate, nested, names);
             }
         }
         StmtKind::While { test, body } => {
-            scan_refs_expression(test, nested, names);
-            scan_refs_statement(body, nested, names);
+            scan_refs_expression(ast, test, nested, names);
+            scan_refs_statement(ast, body, nested, names);
         }
         StmtKind::DoWhile { body, test } => {
-            scan_refs_statement(body, nested, names);
-            scan_refs_expression(test, nested, names);
+            scan_refs_statement(ast, body, nested, names);
+            scan_refs_expression(ast, test, nested, names);
         }
         StmtKind::For {
             init,
@@ -667,164 +702,172 @@ fn scan_refs_statement(statement: &Stmt, nested: bool, names: &mut HashSet<Strin
         } => {
             if let Some(init) = init {
                 match init {
-                    ForInit::Var(declaration) => scan_refs_declaration(declaration, nested, names),
-                    ForInit::Expr(expression) => scan_refs_expression(expression, nested, names),
+                    ForInit::Var(declaration) => scan_refs_declaration(ast, declaration, nested, names),
+                    ForInit::Expr(expression) => scan_refs_expression(ast, expression, nested, names),
                 }
             }
             if let Some(test) = test {
-                scan_refs_expression(test, nested, names);
+                scan_refs_expression(ast, test, nested, names);
             }
             if let Some(update) = update {
-                scan_refs_expression(update, nested, names);
+                scan_refs_expression(ast, update, nested, names);
             }
-            scan_refs_statement(body, nested, names);
+            scan_refs_statement(ast, body, nested, names);
         }
         StmtKind::ForIn { left, right, body } | StmtKind::ForOf { left, right, body } => {
             match left {
-                ForInit::Var(declaration) => scan_refs_declaration(declaration, nested, names),
-                ForInit::Expr(expression) => scan_refs_expression(expression, nested, names),
+                ForInit::Var(declaration) => scan_refs_declaration(ast, declaration, nested, names),
+                ForInit::Expr(expression) => scan_refs_expression(ast, expression, nested, names),
             }
-            scan_refs_expression(right, nested, names);
-            scan_refs_statement(body, nested, names);
+            scan_refs_expression(ast, right, nested, names);
+            scan_refs_statement(ast, body, nested, names);
         }
         StmtKind::Try {
             block,
             handler,
             finalizer,
         } => {
-            scan_refs_statements(block, nested, names);
+            scan_refs_statements(ast, block, nested, names);
             if let Some(handler) = handler {
-                if let Some(param) = &handler.param {
-                    scan_refs_pattern(param, nested, names);
+                if let Some(param) = handler.param {
+                    scan_refs_pattern(ast, param, nested, names);
                 }
-                scan_refs_statements(&handler.body, nested, names);
+                scan_refs_statements(ast, handler.body, nested, names);
             }
             if let Some(finalizer) = finalizer {
-                scan_refs_statements(finalizer, nested, names);
+                scan_refs_statements(ast, finalizer, nested, names);
             }
         }
         StmtKind::Switch {
             discriminant,
             cases,
         } => {
-            scan_refs_expression(discriminant, nested, names);
-            for case in cases {
-                if let Some(test) = &case.test {
-                    scan_refs_expression(test, nested, names);
+            scan_refs_expression(ast, discriminant, nested, names);
+            for case in ast.list(cases) {
+                let case = ast.switch_case(*case);
+                if let Some(test) = case.test {
+                    scan_refs_expression(ast, test, nested, names);
                 }
-                scan_refs_statements(&case.body, nested, names);
+                scan_refs_statements(ast, case.body, nested, names);
             }
         }
-        StmtKind::Labeled { body, .. } => scan_refs_statement(body, nested, names),
+        StmtKind::Labeled { body, .. } => scan_refs_statement(ast, body, nested, names),
     }
 }
 
-fn scan_refs_declaration(declaration: &VarDecl, nested: bool, names: &mut HashSet<String>) {
-    for declarator in &declaration.declarations {
-        scan_refs_pattern(&declarator.pattern, nested, names);
-        if let Some(init) = &declarator.init {
-            scan_refs_expression(init, nested, names);
+fn scan_refs_declaration(ast: &Program, declaration: VarDecl, nested: bool, names: &mut HashSet<String>) {
+    for declarator in ast.list(declaration.declarations) {
+        let declarator = ast.var_declarator(*declarator);
+        scan_refs_pattern(ast, declarator.pattern, nested, names);
+        if let Some(init) = declarator.init {
+            scan_refs_expression(ast, init, nested, names);
         }
     }
 }
 
 /// Only default values and computed keys are references; the bound names are
 /// declarations of the nested scope.
-fn scan_refs_pattern(pattern: &Pattern, nested: bool, names: &mut HashSet<String>) {
-    match pattern {
+fn scan_refs_pattern(ast: &Program, pattern: PatternId, nested: bool, names: &mut HashSet<String>) {
+    match ast.pattern(pattern) {
         Pattern::Ident(_) => {}
-        Pattern::Rest(inner) => scan_refs_pattern(inner, nested, names),
+        Pattern::Rest(inner) => scan_refs_pattern(ast, inner, nested, names),
         Pattern::Array(elements) => {
-            for element in elements.iter().flatten() {
-                scan_refs_pattern(element, nested, names);
+            for element in ast.list(elements) {
+                if *element != NO_NODE {
+                    scan_refs_pattern(ast, *element, nested, names);
+                }
             }
         }
         Pattern::Object(properties) => {
-            for property in properties {
-                if let PropertyName::Computed(expression) = &property.key {
-                    scan_refs_expression(expression, nested, names);
+            for property in ast.list(properties) {
+                let property = ast.object_pattern_property(*property);
+                if let PropertyName::Computed(expression) = property.key {
+                    scan_refs_expression(ast, expression, nested, names);
                 }
-                scan_refs_pattern(&property.value, nested, names);
+                scan_refs_pattern(ast, property.value, nested, names);
             }
         }
         Pattern::Assign { target, default } => {
-            scan_refs_pattern(target, nested, names);
-            scan_refs_expression(default, nested, names);
+            scan_refs_pattern(ast, target, nested, names);
+            scan_refs_expression(ast, default, nested, names);
         }
     }
 }
 
-fn scan_refs_function(function: &Function, names: &mut HashSet<String>) {
-    for param in &function.params {
-        scan_refs_pattern(param, true, names);
+fn scan_refs_function(ast: &Program, function: FunctionId, names: &mut HashSet<String>) {
+    let function = ast.function(function);
+    for param in ast.list(function.params) {
+        scan_refs_pattern(ast, *param, true, names);
     }
-    match &function.body {
-        FunctionBody::Block(statements) => scan_refs_statements(statements, true, names),
-        FunctionBody::Expr(expression) => scan_refs_expression(expression, true, names),
-    }
-}
-
-fn scan_refs_class(class: &ClassDecl, names: &mut HashSet<String>) {
-    if let Some(super_class) = &class.super_class {
-        scan_refs_expression(super_class, true, names);
-    }
-    for element in &class.elements {
-        if let PropertyName::Computed(expression) = &element.key {
-            scan_refs_expression(expression, true, names);
-        }
-        if let Some(value) = &element.value {
-            scan_refs_expression(value, true, names);
-        }
-        if let Some(function) = &element.function {
-            scan_refs_function(function, names);
-        }
+    match function.body {
+        FunctionBody::Block(statements) => scan_refs_statements(ast, statements, true, names),
+        FunctionBody::Expr(expression) => scan_refs_expression(ast, expression, true, names),
     }
 }
 
-fn scan_refs_expression(expression: &Expr, nested: bool, names: &mut HashSet<String>) {
-    match &expression.kind {
+fn scan_refs_class(ast: &Program, class: ClassId, names: &mut HashSet<String>) {
+    let class = ast.class(class);
+    if let Some(super_class) = class.super_class {
+        scan_refs_expression(ast, super_class, true, names);
+    }
+    for element in ast.list(class.elements) {
+        let element = ast.class_element(*element);
+        if let PropertyName::Computed(expression) = element.key {
+            scan_refs_expression(ast, expression, true, names);
+        }
+        if let Some(value) = element.value {
+            scan_refs_expression(ast, value, true, names);
+        }
+        if let Some(function) = element.function {
+            scan_refs_function(ast, function, names);
+        }
+    }
+}
+
+fn scan_refs_expression(ast: &Program, expression: ExprId, nested: bool, names: &mut HashSet<String>) {
+    match ast.expr_kind(expression) {
         ExprKind::Literal(_) | ExprKind::This => {}
         ExprKind::Ident(name) => {
             if nested {
-                names.insert(name.clone());
+                names.insert(ast.str(name).to_owned());
             }
         }
         ExprKind::Function(function) | ExprKind::Arrow(function) => {
-            scan_refs_function(function, names);
+            scan_refs_function(ast, function, names);
         }
-        ExprKind::Class(class) => scan_refs_class(class, names),
+        ExprKind::Class(class) => scan_refs_class(ast, class, names),
         ExprKind::Array(elements) => {
-            for element in elements {
-                match element {
+            for element in ast.list(elements) {
+                match unpack_array_element(*element) {
                     ArrayElement::Hole => {}
                     ArrayElement::Expr(expression) | ArrayElement::Spread(expression) => {
-                        scan_refs_expression(expression, nested, names);
+                        scan_refs_expression(ast, expression, nested, names);
                     }
                 }
             }
         }
         ExprKind::Object(properties) => {
-            for property in properties {
-                match property {
+            for property in ast.list(properties) {
+                match ast.object_property(*property) {
                     ObjectProperty::KeyValue { key, value } => {
                         if let PropertyName::Computed(expression) = key {
-                            scan_refs_expression(expression, nested, names);
+                            scan_refs_expression(ast, expression, nested, names);
                         }
-                        scan_refs_expression(value, nested, names);
+                        scan_refs_expression(ast, value, nested, names);
                     }
                     ObjectProperty::Shorthand(name) => {
                         if nested {
-                            names.insert(name.clone());
+                            names.insert(ast.str(name).to_owned());
                         }
                     }
                     ObjectProperty::Spread(expression) => {
-                        scan_refs_expression(expression, nested, names);
+                        scan_refs_expression(ast, expression, nested, names);
                     }
                     ObjectProperty::Method { key, function, .. } => {
                         if let PropertyName::Computed(expression) = key {
-                            scan_refs_expression(expression, nested, names);
+                            scan_refs_expression(ast, expression, nested, names);
                         }
-                        scan_refs_function(function, names);
+                        scan_refs_function(ast, function, names);
                     }
                 }
             }
@@ -833,75 +876,75 @@ fn scan_refs_expression(expression: &Expr, nested: bool, names: &mut HashSet<Str
         | ExprKind::Update { argument, .. }
         | ExprKind::Spread(argument)
         | ExprKind::Await(argument)
-        | ExprKind::YieldStar(argument) => scan_refs_expression(argument, nested, names),
+        | ExprKind::YieldStar(argument) => scan_refs_expression(ast, argument, nested, names),
         ExprKind::Yield(argument) => {
             if let Some(argument) = argument {
-                scan_refs_expression(argument, nested, names);
+                scan_refs_expression(ast, argument, nested, names);
             }
         }
         ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-            scan_refs_expression(left, nested, names);
-            scan_refs_expression(right, nested, names);
+            scan_refs_expression(ast, left, nested, names);
+            scan_refs_expression(ast, right, nested, names);
         }
         ExprKind::Assign { target, value, .. } => {
-            scan_refs_expression(target, nested, names);
-            scan_refs_expression(value, nested, names);
+            scan_refs_expression(ast, target, nested, names);
+            scan_refs_expression(ast, value, nested, names);
         }
         ExprKind::Conditional {
             test,
             consequent,
             alternate,
         } => {
-            scan_refs_expression(test, nested, names);
-            scan_refs_expression(consequent, nested, names);
-            scan_refs_expression(alternate, nested, names);
+            scan_refs_expression(ast, test, nested, names);
+            scan_refs_expression(ast, consequent, nested, names);
+            scan_refs_expression(ast, alternate, nested, names);
         }
         ExprKind::Sequence(expressions) => {
-            for expression in expressions {
-                scan_refs_expression(expression, nested, names);
+            for expression in ast.list(expressions) {
+                scan_refs_expression(ast, *expression, nested, names);
             }
         }
         ExprKind::Member {
             object, property, ..
         } => {
-            scan_refs_expression(object, nested, names);
+            scan_refs_expression(ast, object, nested, names);
             if let MemberProperty::Computed(expression) = property {
-                scan_refs_expression(expression, nested, names);
+                scan_refs_expression(ast, expression, nested, names);
             }
         }
-        ExprKind::Call {
-            callee, arguments, ..
-        } => {
-            scan_refs_expression(callee, nested, names);
-            for argument in arguments {
-                match argument {
+        ExprKind::Call { callee, arguments, .. } => {
+            scan_refs_expression(ast, callee, nested, names);
+            for argument in ast.list(arguments) {
+                match unpack_argument(*argument) {
                     Argument::Expr(expression) | Argument::Spread(expression) => {
-                        scan_refs_expression(expression, nested, names);
+                        scan_refs_expression(ast, expression, nested, names);
                     }
                 }
             }
         }
         ExprKind::New { callee, arguments } => {
-            scan_refs_expression(callee, nested, names);
-            for argument in arguments {
-                match argument {
+            scan_refs_expression(ast, callee, nested, names);
+            for argument in ast.list(arguments) {
+                match unpack_argument(*argument) {
                     Argument::Expr(expression) | Argument::Spread(expression) => {
-                        scan_refs_expression(expression, nested, names);
+                        scan_refs_expression(ast, expression, nested, names);
                     }
                 }
             }
         }
         ExprKind::Template { expressions, .. } => {
-            for expression in expressions {
-                scan_refs_expression(expression, nested, names);
+            for expression in ast.list(expressions) {
+                scan_refs_expression(ast, *expression, nested, names);
             }
         }
         ExprKind::TaggedTemplate {
-            tag, expressions, ..
+            tag,
+            expressions,
+            ..
         } => {
-            scan_refs_expression(tag, nested, names);
-            for expression in expressions {
-                scan_refs_expression(expression, nested, names);
+            scan_refs_expression(ast, tag, nested, names);
+            for expression in ast.list(expressions) {
+                scan_refs_expression(ast, *expression, nested, names);
             }
         }
     }

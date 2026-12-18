@@ -33,10 +33,10 @@ pub struct Module<'js> {
 impl<'js> Module<'js> {
     /// `JS_NewModuleDef` (quickjs.c:4415): parse and compile a module.
     pub fn declare(ctx: Ctx<'js>, name: &str, source: &str) -> Result<Self> {
-        let program = parser::parse(source).map_err(|error| {
+        let mut program = parser::parse(source).map_err(|error| {
             Error::syntax(error.message, error.offset, error.line, error.column)
         })?;
-        let definition = compiler::compile_module(&program).map_err(|error| {
+        let definition = compiler::compile_module(&mut program).map_err(|error| {
             if error.offset > 0 || error.line > 0 {
                 Error::syntax(error.message, error.offset, error.line, error.column)
             } else {

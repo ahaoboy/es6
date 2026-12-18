@@ -33,17 +33,17 @@ fn constructor(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsR
     let program =
         crate::parser::parse(&source).map_err(|error| realm.syntax_error(error.to_string()))?;
     let function = program
-        .body
-        .into_iter()
-        .find_map(|statement| match statement.kind {
-            StmtKind::Expr(expression) => match expression.kind {
+        .list(program.body)
+        .iter()
+        .find_map(|statement| match program.stmt_kind(*statement) {
+            StmtKind::Expr(expression) => match program.expr_kind(expression) {
                 crate::ast::ExprKind::Function(function) => Some(function),
                 _ => None,
             },
             _ => None,
         })
         .ok_or_else(|| realm.syntax_error("Invalid Function body"))?;
-    let definition = crate::compiler::compile_function_source(&function)
+    let definition = crate::compiler::compile_function_source(&program, function)
         .map_err(|error| realm.syntax_error(error.to_string()))?;
     Ok(realm.make_js_function(definition, Env::new(0, None), None))
 }

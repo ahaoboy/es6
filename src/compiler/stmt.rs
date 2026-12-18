@@ -17,7 +17,7 @@ struct ForNextPlan {
     op: CompareOp,
 }
 
-impl Compiler {
+impl Compiler<'_> {
     /// Static imports are lowered to the host `require()` bridge:
     ///
     /// ```text
@@ -25,23 +25,29 @@ impl Compiler {
     /// Dup; GetPropConst readFileSync; SetVar ...
     /// Pop
     /// ```
-    pub(super) fn compile_import(&mut self, import: &ImportDecl) -> Result<(), ParseError> {
-        self.compile_require(&import.source);
+    pub(super) fn compile_import(&mut self, import: ImportDecl) -> Result<(), ParseError> {
+        let source = self.text(import.source).to_owned();
+        self.compile_require(&source);
 
-        for specifier in &import.specifiers {
-            match specifier {
+        for specifier in self.list(import.specifiers) {
+            match self.import_specifier(*specifier) {
                 ImportSpecifier::Default(local) | ImportSpecifier::Namespace(local) => {
-                    self.emit(Op::Dup);
-                    self.store_ident(local, BindingMode::Auto);
-                }
-                ImportSpecifier::Named { imported, local } if imported == "default" => {
+                    let local = self.text(local);
                     self.emit(Op::Dup);
                     self.store_ident(local, BindingMode::Auto);
                 }
                 ImportSpecifier::Named { imported, local } => {
-                    self.emit(Op::Dup);
-                    self.emit_get_prop_const(imported);
-                    self.store_ident(local, BindingMode::Auto);
+                    let imported = self.text(imported);
+                    if imported == "default" {
+                        let local = self.text(local);
+                        self.emit(Op::Dup);
+                        self.store_ident(local, BindingMode::Auto);
+                    } else {
+                        let local = self.text(local);
+                        self.emit(Op::Dup);
+                        self.emit_get_prop_const(imported);
+                        self.store_ident(local, BindingMode::Auto);
+                    }
                 }
             }
         }
@@ -70,8 +76,8 @@ impl Compiler {
     /// ES2022 16.2.1.6). The namespace is an ordinary object passed to the
     /// compiled module body, like the exports object of QuickJS' module
     /// bindings (`JSModuleDef`, quickjs.c:4381).
-    pub(super) fn compile_export(&mut self, export: &ExportDecl) -> Result<(), ParseError> {
-        match &export.kind {
+    pub(super) fn compile_export(&mut self, export: ExportDecl) -> Result<(), ParseError> {
+        match export.kind {
             ExportKind::Default(expression) => {
                 self.emit_module_exports();
                 self.compile_expr(expression)?;
@@ -79,49 +85,51 @@ impl Compiler {
             }
             ExportKind::Declaration(statement) => {
                 self.compile_statement(statement)?;
-                for name in declaration_names(statement) {
+                for name in declaration_names(self.ast, statement) {
                     self.emit_module_exports();
                     self.emit_ident_load(&name);
                     self.store_export(&name);
                 }
             }
             ExportKind::Named(specifiers) => {
-                for specifier in specifiers {
+                for specifier in self.list(specifiers) {
+                    let specifier = self.export_specifier(*specifier);
+                    let local = self.text(specifier.local).to_owned();
+                    let exported = self.text(specifier.exported).to_owned();
                     self.emit_module_exports();
-                    match &export.source {
-                        Some(source) => {
-                            self.compile_require(source);
-                            self.emit_get_prop_const(&specifier.local);
-                        }
-                        None => self.emit_ident_load(&specifier.local),
+                    if let Some(source) = export.source {
+                        let source = self.text(source);
+                        self.compile_require(source);
+                        self.emit_get_prop_const(&local);
+                    } else {
+                        self.emit_ident_load(&local);
                     }
-                    self.store_export(&specifier.exported);
+                    self.store_export(&exported);
                 }
             }
             ExportKind::All { alias } => {
-                let Some(source) = &export.source else {
+                let Some(source) = export.source else {
                     return Err(self.error("`export *` requires a module specifier"));
                 };
-                match alias {
-                    Some(alias) => {
-                        self.emit_module_exports();
-                        self.compile_require(source);
-                        self.store_export(alias);
-                    }
-                    None => {
-                        self.emit_module_exports();
-                        self.compile_require(source);
-                        self.emit(Op::ExportAll);
-                    }
+                let source = self.text(source);
+                if let Some(alias) = alias {
+                    let alias = self.text(alias);
+                    self.emit_module_exports();
+                    self.compile_require(source);
+                    self.store_export(alias);
+                } else {
+                    self.emit_module_exports();
+                    self.compile_require(source);
+                    self.emit(Op::ExportAll);
                 }
             }
         }
         Ok(())
     }
 
-    pub(super) fn compile_statement(&mut self, statement: &Stmt) -> Result<(), ParseError> {
-        self.span = statement.span;
-        match &statement.kind {
+    pub(super) fn compile_statement(&mut self, statement: StmtId) -> Result<(), ParseError> {
+        self.span = self.stmt_span(statement);
+        match self.stmt_kind(statement) {
             StmtKind::Empty | StmtKind::Debugger => {}
             StmtKind::Expr(expression) => {
                 if !self.compile_discard_expr(expression)? {
@@ -136,18 +144,22 @@ impl Compiler {
                 self.compile_var_declaration(declaration)?;
             }
             StmtKind::Function(function) => {
+                let name = self.function(function).name;
                 let def = self.compile_child_function(function, false, false, true)?;
                 let constant = self.add_constant(Constant::Function(def));
                 self.emit(Op::Closure(constant));
-                if let Some(name) = &function.name {
+                if let Some(name) = name {
+                    let name = self.text(name);
                     self.store_ident(name, BindingMode::Auto);
                 } else {
                     self.emit(Op::Pop);
                 }
             }
             StmtKind::Class(class) => {
+                let name = self.class(class).name;
                 self.compile_class(class)?;
-                if let Some(name) = &class.name {
+                if let Some(name) = name {
+                    let name = self.text(name);
                     self.store_ident(name, BindingMode::Auto);
                 } else {
                     self.emit(Op::Pop);
@@ -205,10 +217,12 @@ impl Compiler {
                 }
             }
             StmtKind::Break(label) => {
-                self.compile_break(label.as_deref())?;
+                let label = label.map(|label| self.text(label));
+                self.compile_break(label)?;
             }
             StmtKind::Continue(label) => {
-                self.compile_continue(label.as_deref())?;
+                let label = label.map(|label| self.text(label));
+                self.compile_continue(label)?;
             }
             StmtKind::Throw(expression) => {
                 self.compile_expr(expression)?;
@@ -219,7 +233,7 @@ impl Compiler {
                 handler,
                 finalizer,
             } => {
-                self.compile_try(block, handler.as_ref(), finalizer.as_deref())?;
+                self.compile_try(block, handler, finalizer)?;
             }
             StmtKind::Switch {
                 discriminant,
@@ -228,8 +242,9 @@ impl Compiler {
                 self.compile_switch(discriminant, cases)?;
             }
             StmtKind::Labeled { label, body } => {
+                let label = self.text(label).to_owned();
                 let is_loop = matches!(
-                    body.kind,
+                    self.stmt_kind(body),
                     StmtKind::While { .. }
                         | StmtKind::DoWhile { .. }
                         | StmtKind::For { .. }
@@ -240,7 +255,7 @@ impl Compiler {
                     self.pending_label = Some(label.clone());
                 }
                 let context = BreakContext {
-                    label: Some(label.clone()),
+                    label: Some(label),
                     env_depth: self.local_frames.len(),
                     stack_cleanup: 0,
                     try_depth: self.try_depth,
@@ -260,19 +275,19 @@ impl Compiler {
         Ok(())
     }
 
-    pub(super) fn compile_stmt_or_block(&mut self, statement: &Stmt) -> Result<(), ParseError> {
+    pub(super) fn compile_stmt_or_block(&mut self, statement: StmtId) -> Result<(), ParseError> {
         self.compile_statement(statement)
     }
 
-    pub(super) fn compile_block(&mut self, statements: &[Stmt]) -> Result<(), ParseError> {
-        let names = collect_direct_bindings(statements);
+    pub(super) fn compile_block(&mut self, statements: ListId) -> Result<(), ParseError> {
+        let names = collect_direct_bindings(self.ast, statements);
         if names.is_empty() {
             self.hoist_functions(statements, false)?;
-            for statement in statements {
-                if matches!(statement.kind, StmtKind::Function(_)) {
+            for statement in self.list(statements) {
+                if matches!(self.stmt_kind(*statement), StmtKind::Function(_)) {
                     continue;
                 }
-                self.compile_statement(statement)?;
+                self.compile_statement(*statement)?;
             }
             return Ok(());
         }
@@ -284,11 +299,11 @@ impl Compiler {
         self.local_frames.push(frame);
         self.emit(Op::PushEnv(size));
         self.hoist_functions(statements, false)?;
-        for statement in statements {
-            if matches!(statement.kind, StmtKind::Function(_)) {
+        for statement in self.list(statements) {
+            if matches!(self.stmt_kind(*statement), StmtKind::Function(_)) {
                 continue;
             }
-            self.compile_statement(statement)?;
+            self.compile_statement(*statement)?;
         }
         self.emit(Op::PopEnv);
         self.local_frames.pop();
@@ -297,23 +312,24 @@ impl Compiler {
 
     pub(super) fn compile_var_declaration(
         &mut self,
-        declaration: &VarDecl,
+        declaration: VarDecl,
     ) -> Result<(), ParseError> {
-        for declarator in &declaration.declarations {
+        for declarator in self.list(declaration.declarations) {
+            let declarator = self.var_declarator(*declarator);
             // `var x;` is fully handled by hoisting. In particular it must not
             // overwrite a parameter binding with the same name.
             if declarator.init.is_none() && declaration.kind == VarKind::Var {
                 continue;
             }
-            if let Some(init) = &declarator.init {
+            if let Some(init) = declarator.init {
                 self.compile_expr(init)?;
             } else {
                 self.emit(Op::Undefined);
             }
             if declaration.kind == VarKind::Var && self.lookup_global_mode() {
-                self.bind_pattern(&declarator.pattern, BindingMode::Global)?;
+                self.bind_pattern(declarator.pattern, BindingMode::Global)?;
             } else {
-                self.bind_pattern(&declarator.pattern, BindingMode::Auto)?;
+                self.bind_pattern(declarator.pattern, BindingMode::Auto)?;
             }
         }
         Ok(())
@@ -325,37 +341,39 @@ impl Compiler {
     /// round-trip; the fused form gets the same effect here).
     pub(super) fn emit_test_jump(
         &mut self,
-        test: &Expr,
+        test: ExprId,
         jump_if_true: bool,
     ) -> Result<usize, ParseError> {
-        self.span = test.span;
+        self.span = self.expr_span(test);
+        let kind = self.expr_kind(test);
         if let ExprKind::Binary {
             op: BinaryOp::BitAnd,
             left,
             right,
-        } = &test.kind
-            && let ExprKind::Ident(name) = &left.kind
-            && let ExprKind::Literal(Literal::Number(value)) = &right.kind
+        } = kind
+            && let ExprKind::Ident(name) = self.expr_kind(left)
+            && let ExprKind::Literal(Literal::Number(value)) = self.expr_kind(right)
             && value.fract() == 0.0
-            && *value >= i32::MIN as f64
-            && *value <= i32::MAX as f64
-            && let Some(reference) = self.resolve(name)
+            && value >= i32::MIN as f64
+            && value <= i32::MAX as f64
+            && let Some(reference) = self.resolve(self.text(name))
         {
             return Ok(self.emit_jump(Op::BitAndVarConstJump {
                 depth: reference.depth,
                 slot: reference.slot,
-                value: *value as i32,
+                value: value as i32,
                 jump_if_true,
                 target: 0,
             }));
         }
-        if let ExprKind::Binary { op, left, right } = &test.kind
-            && let Some(op) = comparison_op(*op)
-            && let ExprKind::Ident(name) = &left.kind
-            && let Some(left_ref) = self.resolve(name)
+        if let ExprKind::Binary { op, left, right } = kind
+            && let Some(op) = comparison_op(op)
+            && let ExprKind::Ident(name) = self.expr_kind(left)
+            && let Some(left_ref) = self.resolve(self.text(name))
         {
-            if let ExprKind::Ident(right_name) = &right.kind
-                && let Some(right_ref) = self.resolve(right_name)
+            let right_kind = self.expr_kind(right);
+            if let ExprKind::Ident(right_name) = right_kind
+                && let Some(right_ref) = self.resolve(self.text(right_name))
             {
                 return Ok(self.emit_jump(Op::CompareVarsJump {
                     op,
@@ -367,16 +385,16 @@ impl Compiler {
                     target: 0,
                 }));
             }
-            if let ExprKind::Literal(Literal::Number(value)) = &right.kind
+            if let ExprKind::Literal(Literal::Number(value)) = right_kind
                 && value.fract() == 0.0
-                && *value >= i32::MIN as f64
-                && *value <= i32::MAX as f64
+                && value >= i32::MIN as f64
+                && value <= i32::MAX as f64
             {
                 return Ok(self.emit_jump(Op::CompareVarConstJump {
                     op,
                     depth: left_ref.depth,
                     slot: left_ref.slot,
-                    value: *value as i32,
+                    value: value as i32,
                     jump_if_true,
                     target: 0,
                 }));
@@ -390,7 +408,7 @@ impl Compiler {
         }))
     }
 
-    pub(super) fn compile_while(&mut self, test: &Expr, body: &Stmt) -> Result<(), ParseError> {
+    pub(super) fn compile_while(&mut self, test: ExprId, body: StmtId) -> Result<(), ParseError> {
         let start = self.position();
         let end_jump = self.emit_test_jump(test, false)?;
         let label = self.pending_label.take();
@@ -428,7 +446,7 @@ impl Compiler {
         Ok(())
     }
 
-    pub(super) fn compile_do_while(&mut self, body: &Stmt, test: &Expr) -> Result<(), ParseError> {
+    pub(super) fn compile_do_while(&mut self, body: StmtId, test: ExprId) -> Result<(), ParseError> {
         let start = self.position();
         let label = self.pending_label.take();
         let break_context = BreakContext {
@@ -469,33 +487,39 @@ impl Compiler {
     /// Recognize `for (…; i < limit; i++)` so the increment and the loop
     /// test become one opcode. QuickJS keeps `OP_inc_loc` and the comparison
     /// separate; fusing them removes one dispatch and one local read.
-    fn for_next_plan(&mut self, test: Option<&Expr>, update: Option<&Expr>) -> Option<ForNextPlan> {
+    fn for_next_plan(
+        &mut self,
+        test: Option<ExprId>,
+        update: Option<ExprId>,
+    ) -> Option<ForNextPlan> {
         let test = test?;
         let update = update?;
         let ExprKind::Update {
             op: update_op,
             argument,
             ..
-        } = &update.kind
+        } = self.expr_kind(update)
         else {
             return None;
         };
-        let ExprKind::Ident(update_name) = &argument.kind else {
+        let ExprKind::Ident(update_name) = self.expr_kind(argument) else {
             return None;
         };
-        let ExprKind::Binary { op, left, right } = &test.kind else {
+        let update_name = self.text(update_name);
+        let ExprKind::Binary { op, left, right } = self.expr_kind(test) else {
             return None;
         };
-        let op = comparison_op(*op)?;
-        let ExprKind::Ident(test_name) = &left.kind else {
+        let op = comparison_op(op)?;
+        let ExprKind::Ident(test_name) = self.expr_kind(left) else {
             return None;
         };
-        if test_name != update_name {
+        if self.text(test_name) != update_name {
             return None;
         }
         let reference = self.resolve(update_name)?;
-        let limit = match &right.kind {
+        let limit = match self.expr_kind(right) {
             ExprKind::Ident(name) => {
+                let name = self.text(name);
                 let reference = self.resolve(name)?;
                 LoopLimit::Var {
                     depth: reference.depth,
@@ -504,10 +528,10 @@ impl Compiler {
             }
             ExprKind::Literal(Literal::Number(value))
                 if value.fract() == 0.0
-                    && *value >= i32::MIN as f64
-                    && *value <= i32::MAX as f64 =>
+                    && value >= i32::MIN as f64
+                    && value <= i32::MAX as f64 =>
             {
-                LoopLimit::Const(*value)
+                LoopLimit::Const(value)
             }
             _ => return None,
         };
@@ -526,29 +550,28 @@ impl Compiler {
 
     pub(super) fn compile_for(
         &mut self,
-        init: &Option<ForInit>,
-        test: &Option<Expr>,
-        update: &Option<Expr>,
-        body: &Stmt,
+        init: Option<ForInit>,
+        test: Option<ExprId>,
+        update: Option<ExprId>,
+        body: StmtId,
     ) -> Result<(), ParseError> {
         let lexical = matches!(
             init,
             Some(ForInit::Var(declaration)) if declaration.kind != VarKind::Var
         );
         if lexical {
-            let declaration = match init {
-                Some(ForInit::Var(declaration)) => declaration,
-                _ => unreachable!(),
+            let Some(ForInit::Var(declaration)) = init else {
+                unreachable!();
             };
             // QuickJS only materializes a fresh binding per iteration when a
             // closure can observe it (`resolve_variables`, quickjs.c:35111).
             // Without captures the loop variables live in the enclosing
             // scope like `var`, which removes the per-iteration
             // PushEnv/copy/PopEnv sequence entirely.
-            let names: Vec<String> = declaration
-                .declarations
+            let names: Vec<String> = self
+                .list(declaration.declarations)
                 .iter()
-                .flat_map(|declarator| pattern_names(&declarator.pattern))
+                .flat_map(|declarator| pattern_names(self.ast, self.var_declarator(*declarator).pattern))
                 .collect();
             if self.local_frames.len() == 1 && !names.iter().any(|name| self.name_is_captured(name))
             {
@@ -556,12 +579,7 @@ impl Compiler {
                 for name in &names {
                     frame.declare(name);
                 }
-                match init {
-                    Some(ForInit::Var(declaration)) => {
-                        self.compile_var_declaration(declaration)?;
-                    }
-                    _ => unreachable!(),
-                }
+                self.compile_var_declaration(declaration)?;
                 // Fall through to the shared fused loop body below.
                 let start = self.position();
                 let end_jump = if let Some(test) = test {
@@ -570,7 +588,7 @@ impl Compiler {
                     None
                 };
                 let body_start = self.position();
-                let next_plan = self.for_next_plan(test.as_ref(), update.as_ref());
+                let next_plan = self.for_next_plan(test, update);
                 let label = self.pending_label.take();
                 let break_context = BreakContext {
                     label: label.clone(),
@@ -639,8 +657,8 @@ impl Compiler {
                 return Ok(());
             }
             let mut frame = self.scope_frame();
-            for declarator in &declaration.declarations {
-                for name in pattern_names(&declarator.pattern) {
+            for declarator in self.list(declaration.declarations) {
+                for name in pattern_names(self.ast, self.var_declarator(*declarator).pattern) {
                     frame.declare(&name);
                 }
             }
@@ -765,7 +783,7 @@ impl Compiler {
             None
         };
         let body_start = self.position();
-        let next_plan = self.for_next_plan(test.as_ref(), update.as_ref());
+        let next_plan = self.for_next_plan(test, update);
         let label = self.pending_label.take();
         let break_context = BreakContext {
             label: label.clone(),
@@ -813,9 +831,9 @@ impl Compiler {
         }
         if !jumped
             && let Some(update) = update
-            && let ExprKind::Update { op, argument, .. } = &update.kind
-            && let ExprKind::Ident(name) = &argument.kind
-            && let Some(reference) = self.resolve(name)
+            && let ExprKind::Update { op, argument, .. } = self.expr_kind(update)
+            && let ExprKind::Ident(name) = self.expr_kind(argument)
+            && let Some(reference) = self.resolve(self.text(name))
         {
             self.emit(Op::UpdateVarJump {
                 depth: reference.depth,
@@ -853,9 +871,9 @@ impl Compiler {
 
     pub(super) fn compile_for_in_of(
         &mut self,
-        left: &ForInit,
-        right: &Expr,
-        body: &Stmt,
+        left: ForInit,
+        right: ExprId,
+        body: StmtId,
         is_in: bool,
         _is_await: bool,
     ) -> Result<(), ParseError> {
@@ -868,10 +886,12 @@ impl Compiler {
             let ForInit::Var(declaration) = left else {
                 unreachable!();
             };
-            let names: Vec<String> = declaration
-                .declarations
+            let names: Vec<String> = self
+                .list(declaration.declarations)
                 .first()
-                .map(|declarator| pattern_names(&declarator.pattern))
+                .map(|declarator| {
+                    pattern_names(self.ast, self.var_declarator(*declarator).pattern)
+                })
                 .unwrap_or_default();
             self.local_frames.len() == 1 && !names.iter().any(|name| self.name_is_captured(name))
         } else {
@@ -888,8 +908,8 @@ impl Compiler {
                 unreachable!();
             };
             let mut frame = self.scope_frame();
-            if let Some(declarator) = declaration.declarations.first() {
-                for name in pattern_names(&declarator.pattern) {
+            if let Some(declarator) = self.list(declaration.declarations).first() {
+                for name in pattern_names(self.ast, self.var_declarator(*declarator).pattern) {
                     frame.declare(&name);
                 }
             }
@@ -900,8 +920,8 @@ impl Compiler {
             let ForInit::Var(declaration) = left else {
                 unreachable!();
             };
-            if let Some(declarator) = declaration.declarations.first() {
-                let names = pattern_names(&declarator.pattern);
+            if let Some(declarator) = self.list(declaration.declarations).first() {
+                let names = pattern_names(self.ast, self.var_declarator(*declarator).pattern);
                 let frame = self.local_frames.last_mut().expect("scope frame");
                 for name in &names {
                     frame.declare(name);
@@ -910,8 +930,8 @@ impl Compiler {
         }
         match left {
             ForInit::Var(declaration) => {
-                if let Some(declarator) = declaration.declarations.first() {
-                    self.bind_pattern(&declarator.pattern, BindingMode::Auto)?;
+                if let Some(declarator) = self.list(declaration.declarations).first() {
+                    self.bind_pattern(self.var_declarator(*declarator).pattern, BindingMode::Auto)?;
                 }
             }
             ForInit::Expr(expression) => {
@@ -1035,7 +1055,7 @@ impl Compiler {
         for index in (target_depth..stack.len()).rev() {
             let saved = self.finally_stack.clone();
             self.finally_stack.truncate(index);
-            self.compile_block(&stack[index])?;
+            self.compile_block(stack[index])?;
             self.finally_stack = saved;
         }
         Ok(())
@@ -1060,14 +1080,14 @@ impl Compiler {
 
     pub(super) fn compile_try(
         &mut self,
-        block: &[Stmt],
-        handler: Option<&CatchClause>,
-        finalizer: Option<&[Stmt]>,
+        block: ListId,
+        handler: Option<CatchClause>,
+        finalizer: Option<ListId>,
     ) -> Result<(), ParseError> {
         let try_start = self.emit_jump(Op::TryStart(0));
         self.try_depth += 1;
         if let Some(finalizer) = finalizer {
-            self.finally_stack.push(finalizer.to_vec());
+            self.finally_stack.push(finalizer);
         }
         self.compile_statements_in_scope(block)?;
         if finalizer.is_some() {
@@ -1081,8 +1101,8 @@ impl Compiler {
 
         if let Some(handler) = handler {
             let mut frame = self.scope_frame();
-            if let Some(param) = &handler.param {
-                for name in pattern_names(param) {
+            if let Some(param) = handler.param {
+                for name in pattern_names(self.ast, param) {
                     frame.declare(&name);
                 }
             }
@@ -1091,15 +1111,15 @@ impl Compiler {
                 self.local_frames.push(frame);
                 self.emit(Op::PushEnv(size));
             }
-            if let Some(param) = &handler.param {
+            if let Some(param) = handler.param {
                 self.bind_pattern(param, BindingMode::Auto)?;
             } else {
                 self.emit(Op::Pop);
             }
             if let Some(finalizer) = finalizer {
-                self.finally_stack.push(finalizer.to_vec());
+                self.finally_stack.push(finalizer);
             }
-            self.compile_statements_in_scope(&handler.body)?;
+            self.compile_statements_in_scope(handler.body)?;
             if finalizer.is_some() {
                 self.finally_stack.pop();
             }
@@ -1125,14 +1145,14 @@ impl Compiler {
         } else {
             let finally_pc = self.position();
             self.patch_jump(normal_jump, finally_pc);
-            self.compile_statements_in_scope(finalizer.unwrap_or(&[]))?;
+            self.compile_statements_in_scope(finalizer.unwrap_or(ListId::EMPTY))?;
         }
         Ok(())
     }
 
     pub(super) fn compile_statements_in_scope(
         &mut self,
-        statements: &[Stmt],
+        statements: ListId,
     ) -> Result<usize, ParseError> {
         self.compile_block(statements)?;
         Ok(self.position())
@@ -1140,16 +1160,21 @@ impl Compiler {
 
     pub(super) fn compile_switch(
         &mut self,
-        discriminant: &Expr,
-        cases: &[SwitchCase],
+        discriminant: ExprId,
+        cases: ListId,
     ) -> Result<(), ParseError> {
         let (depth, slot) = self.alloc_temp();
         self.compile_expr(discriminant)?;
         self.emit_set(depth, slot);
         let mut body_jumps = Vec::new();
         let mut default_index = None;
+        let cases: Vec<SwitchCase> = self
+            .list(cases)
+            .iter()
+            .map(|case| self.switch_case(*case))
+            .collect();
         for (index, case) in cases.iter().enumerate() {
-            if let Some(test) = &case.test {
+            if let Some(test) = case.test {
                 self.emit_get(depth, slot);
                 self.compile_expr(test)?;
                 self.emit(Op::Eq);
@@ -1178,8 +1203,8 @@ impl Compiler {
             if let Some(jump) = body_jumps[index] {
                 self.patch_jump(jump, self.position());
             }
-            for statement in &case.body {
-                self.compile_statement(statement)?;
+            for statement in self.list(case.body) {
+                self.compile_statement(*statement)?;
             }
         }
         let end = self.position();

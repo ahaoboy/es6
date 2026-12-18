@@ -4,14 +4,15 @@
 
 use super::*;
 
-impl Compiler {
+impl Compiler<'_> {
     /// QuickJS expression lowering from `js_parse_expr2` and the operator
     /// specific parsers (quickjs.c:28515).
-    pub(super) fn compile_expr(&mut self, expression: &Expr) -> Result<(), ParseError> {
-        self.span = expression.span;
-        match &expression.kind {
+    pub(super) fn compile_expr(&mut self, expression: ExprId) -> Result<(), ParseError> {
+        self.span = self.expr_span(expression);
+        match self.expr_kind(expression) {
             ExprKind::Literal(literal) => self.compile_literal(literal),
             ExprKind::Ident(name) => {
+                let name = self.text(name);
                 if let Some(reference) = self.resolve(name) {
                     self.emit_get(reference.depth, reference.slot);
                 } else {
@@ -32,19 +33,21 @@ impl Compiler {
                 self.emit(Op::Closure(constant));
             }
             ExprKind::Class(class) => self.compile_class(class)?,
-            ExprKind::Unary { op, argument } => self.compile_unary(*op, argument)?,
+            ExprKind::Unary { op, argument } => self.compile_unary(op, argument)?,
             ExprKind::Update {
                 op,
                 prefix,
                 argument,
-            } => self.compile_update(*op, *prefix, argument)?,
+            } => self.compile_update(op, prefix, argument)?,
             ExprKind::Binary { op, left, right } => {
-                if *op == BinaryOp::Add
-                    && let ExprKind::Ident(left_name) = &left.kind
-                    && let Some(left_ref) = self.resolve(left_name)
+                let left_kind = self.expr_kind(left);
+                let right_kind = self.expr_kind(right);
+                if op == BinaryOp::Add
+                    && let ExprKind::Ident(left_name) = left_kind
+                    && let Some(left_ref) = self.resolve(self.text(left_name))
                 {
-                    if let ExprKind::Ident(right_name) = &right.kind
-                        && let Some(right_ref) = self.resolve(right_name)
+                    if let ExprKind::Ident(right_name) = right_kind
+                        && let Some(right_ref) = self.resolve(self.text(right_name))
                     {
                         self.emit(Op::AddVars {
                             left_depth: left_ref.depth,
@@ -54,8 +57,8 @@ impl Compiler {
                         });
                         return Ok(());
                     }
-                    if let ExprKind::Literal(Literal::Number(value)) = &right.kind {
-                        let index = self.number_constant(*value);
+                    if let ExprKind::Literal(Literal::Number(value)) = right_kind {
+                        let index = self.number_constant(value);
                         self.emit(Op::AddVarConst {
                             depth: left_ref.depth,
                             slot: left_ref.slot,
@@ -64,12 +67,12 @@ impl Compiler {
                         return Ok(());
                     }
                 }
-                if let Some(kind) = binary_kind(*op)
-                    && let ExprKind::Ident(left_name) = &left.kind
-                    && let Some(left_ref) = self.resolve(left_name)
+                if let Some(kind) = binary_kind(op)
+                    && let ExprKind::Ident(left_name) = left_kind
+                    && let Some(left_ref) = self.resolve(self.text(left_name))
                 {
-                    if let ExprKind::Ident(right_name) = &right.kind
-                        && let Some(right_ref) = self.resolve(right_name)
+                    if let ExprKind::Ident(right_name) = right_kind
+                        && let Some(right_ref) = self.resolve(self.text(right_name))
                     {
                         self.emit(Op::BinaryVars {
                             op: kind,
@@ -80,8 +83,8 @@ impl Compiler {
                         });
                         return Ok(());
                     }
-                    if let ExprKind::Literal(Literal::Number(value)) = &right.kind {
-                        let value = self.number_constant(*value);
+                    if let ExprKind::Literal(Literal::Number(value)) = right_kind {
+                        let value = self.number_constant(value);
                         self.emit(Op::BinaryVarConst {
                             op: kind,
                             depth: left_ref.depth,
@@ -99,11 +102,11 @@ impl Compiler {
                     _ => None,
                 };
                 if let Some(compare) = compare
-                    && let ExprKind::Ident(left_name) = &left.kind
-                    && let Some(left_ref) = self.resolve(left_name)
+                    && let ExprKind::Ident(left_name) = left_kind
+                    && let Some(left_ref) = self.resolve(self.text(left_name))
                 {
-                    if let ExprKind::Ident(right_name) = &right.kind
-                        && let Some(right_ref) = self.resolve(right_name)
+                    if let ExprKind::Ident(right_name) = right_kind
+                        && let Some(right_ref) = self.resolve(self.text(right_name))
                     {
                         self.emit(Op::CompareVars {
                             op: compare,
@@ -114,8 +117,8 @@ impl Compiler {
                         });
                         return Ok(());
                     }
-                    if let ExprKind::Literal(Literal::Number(value)) = &right.kind {
-                        let value = self.number_constant(*value);
+                    if let ExprKind::Literal(Literal::Number(value)) = right_kind {
+                        let value = self.number_constant(value);
                         self.emit(Op::CompareVarConst {
                             op: compare,
                             depth: left_ref.depth,
@@ -127,11 +130,11 @@ impl Compiler {
                 }
                 self.compile_expr(left)?;
                 self.compile_expr(right)?;
-                self.emit(binary_op(*op));
+                self.emit(binary_op(op));
             }
             ExprKind::Logical { op, left, right } => {
                 self.compile_expr(left)?;
-                if *op == LogicalOp::Nullish {
+                if op == LogicalOp::Nullish {
                     // Keep the left value when it is not nullish; otherwise
                     // discard it and evaluate the right operand.
                     self.emit(Op::Dup);
@@ -159,7 +162,7 @@ impl Compiler {
                 }
             }
             ExprKind::Assign { op, target, value } => {
-                self.compile_assignment(*op, target, value)?;
+                self.compile_assignment(op, target, value)?;
             }
             ExprKind::Conditional {
                 test,
@@ -176,8 +179,9 @@ impl Compiler {
                 self.patch_jump(end_jump, end);
             }
             ExprKind::Sequence(expressions) => {
+                let expressions = self.list(expressions);
                 for (index, expression) in expressions.iter().enumerate() {
-                    self.compile_expr(expression)?;
+                    self.compile_expr(*expression)?;
                     if index + 1 != expressions.len() {
                         self.emit(Op::Pop);
                     }
@@ -188,24 +192,25 @@ impl Compiler {
                 property,
                 optional,
             } => {
-                if expr_has_optional(expression) && !chain_has_super(expression) {
+                if self.expr_has_optional(expression) && !self.chain_has_super(expression) {
                     return self.compile_optional_chain(expression, false);
                 }
-                if matches!(&object.kind, ExprKind::Ident(name) if name == "super")
+                if matches!(self.expr_kind(object), ExprKind::Ident(name) if self.text(name) == "super")
                     && self.super_allowed
                 {
                     self.compile_member_key(property)?;
                     self.emit(Op::SuperGetProp);
-                } else if *optional {
+                } else if optional {
                     self.compile_optional_member(object, property)?;
                 } else {
                     let mut fused = false;
                     if let MemberProperty::Computed(index) = property
-                        && let ExprKind::Ident(object_name) = &object.kind
-                        && let Some(object_ref) = self.resolve(object_name)
+                        && let ExprKind::Ident(object_name) = self.expr_kind(object)
+                        && let Some(object_ref) = self.resolve(self.text(object_name))
                     {
-                        if let ExprKind::Ident(index_name) = &index.kind
-                            && let Some(index_ref) = self.resolve(index_name)
+                        let index_kind = self.expr_kind(index);
+                        if let ExprKind::Ident(index_name) = index_kind
+                            && let Some(index_ref) = self.resolve(self.text(index_name))
                         {
                             self.emit(Op::GetIndexVar {
                                 object_depth: object_ref.depth,
@@ -218,9 +223,9 @@ impl Compiler {
                             op,
                             prefix,
                             argument,
-                        } = &index.kind
-                            && let ExprKind::Ident(index_name) = &argument.kind
-                            && let Some(index_ref) = self.resolve(index_name)
+                        } = index_kind
+                            && let ExprKind::Ident(index_name) = self.expr_kind(argument)
+                            && let Some(index_ref) = self.resolve(self.text(index_name))
                         {
                             self.emit(Op::GetIndexUpdate {
                                 object_depth: object_ref.depth,
@@ -232,26 +237,24 @@ impl Compiler {
                                 } else {
                                     -1
                                 },
-                                prefix: *prefix,
+                                prefix,
                             });
                             fused = true;
                         }
                     }
                     if !fused
                         && let MemberProperty::Ident(name) = property
-                        && let Some(fused) = self.try_fused_member_read(object, name)
                     {
-                        debug_assert!(fused);
+                        let name = self.text(name);
+                        if self.try_fused_member_read(object, name).is_none() {
+                            self.compile_expr(object)?;
+                            self.emit_get_prop_const(name);
+                        }
                     } else if !fused {
                         self.compile_expr(object)?;
-                        match property {
-                            MemberProperty::Ident(name) => {
-                                self.emit_get_prop_const(name);
-                            }
-                            MemberProperty::Computed(expression) => {
-                                self.compile_expr(expression)?;
-                                self.emit(Op::GetProp);
-                            }
+                        if let MemberProperty::Computed(expression) = property {
+                            self.compile_expr(expression)?;
+                            self.emit(Op::GetProp);
                         }
                     }
                 }
@@ -261,10 +264,10 @@ impl Compiler {
                 arguments,
                 optional,
             } => {
-                if expr_has_optional(expression) && !chain_has_super(expression) {
+                if self.expr_has_optional(expression) && !self.chain_has_super(expression) {
                     return self.compile_optional_chain(expression, false);
                 }
-                self.compile_call(callee, arguments, false, *optional, false)?;
+                self.compile_call(callee, arguments, false, optional, false)?;
             }
             ExprKind::New { callee, arguments } => {
                 self.compile_call(callee, arguments, true, false, false)?;
@@ -273,12 +276,14 @@ impl Compiler {
                 quasis,
                 expressions,
             } => {
-                self.push_string(quasis.first().map(String::as_str).unwrap_or(""));
+                let quasis = self.list(quasis);
+                let expressions = self.list(expressions);
+                self.push_string(quasis.first().map(|quasi| self.text(*quasi)).unwrap_or(""));
                 for (index, expression) in expressions.iter().enumerate() {
-                    self.compile_expr(expression)?;
+                    self.compile_expr(*expression)?;
                     self.emit(Op::Add);
                     if let Some(quasi) = quasis.get(index + 1) {
-                        self.push_string(quasi);
+                        self.push_string(self.text(*quasi));
                         self.emit(Op::Add);
                     }
                 }
@@ -288,14 +293,16 @@ impl Compiler {
                 quasis,
                 expressions,
             } => {
+                let quasis = self.list(quasis);
+                let expressions = self.list(expressions);
                 self.compile_expr(tag)?;
                 self.emit(Op::NewArray(0));
                 for quasi in quasis {
-                    self.push_string(quasi);
+                    self.push_string(self.text(*quasi));
                     self.emit(Op::ArrayPush);
                 }
                 for expression in expressions {
-                    self.compile_expr(expression)?;
+                    self.compile_expr(*expression)?;
                 }
                 self.emit(Op::Call((expressions.len() + 1) as u16));
             }
@@ -354,39 +361,36 @@ impl Compiler {
         Ok(())
     }
 
-    pub(super) fn compile_literal(&mut self, literal: &Literal) {
+    pub(super) fn compile_literal(&mut self, literal: Literal) {
         match literal {
             Literal::Undefined => self.emit(Op::Undefined),
             Literal::Null => self.emit(Op::Null),
             Literal::Bool(true) => self.emit(Op::True),
             Literal::Bool(false) => self.emit(Op::False),
             Literal::Number(value) => {
-                let index = self.number_constant(*value);
+                let index = self.number_constant(value);
                 self.emit(Op::PushConst(index));
             }
             Literal::String(value) => {
                 let index = self.add_constant(Constant::String(crate::string::JsString::from(
-                    value.as_str(),
+                    self.text(value),
                 )));
                 self.emit(Op::PushConst(index));
             }
             Literal::Regex { source, flags } => {
                 let index = self.add_constant(Constant::Regex {
-                    source: Rc::from(source.as_str()),
-                    flags: Rc::from(flags.as_str()),
+                    source: Rc::from(self.text(source)),
+                    flags: Rc::from(self.text(flags)),
                 });
                 self.emit(Op::PushConst(index));
             }
         }
     }
 
-    pub(super) fn compile_array_literal(
-        &mut self,
-        elements: &[ArrayElement],
-    ) -> Result<(), ParseError> {
+    pub(super) fn compile_array_literal(&mut self, elements: ListId) -> Result<(), ParseError> {
         self.emit(Op::NewArray(0));
-        for element in elements {
-            match element {
+        for element in self.list(elements) {
+            match unpack_array_element(*element) {
                 ArrayElement::Hole => {
                     self.emit(Op::Undefined);
                     self.emit(Op::ArrayPush);
@@ -406,23 +410,24 @@ impl Compiler {
 
     pub(super) fn compile_object_literal(
         &mut self,
-        properties: &[ObjectProperty],
+        properties: ListId,
     ) -> Result<(), ParseError> {
+        let properties = self.list(properties);
         if !properties.is_empty() {
             let mut keys = Vec::with_capacity(properties.len());
             let mut static_keys = true;
             for property in properties {
-                match property {
+                match self.object_property(*property) {
                     ObjectProperty::KeyValue { key, .. } => {
-                        if let Some(name) = static_property_name(key) {
-                            keys.push(crate::string::JsString::from(name));
+                        if let Some(name) = static_property_name(self.ast, key) {
+                            keys.push(crate::string::JsString::from(name.as_str()));
                         } else {
                             static_keys = false;
                             break;
                         }
                     }
                     ObjectProperty::Shorthand(name) => {
-                        keys.push(crate::string::JsString::from(name.as_str()))
+                        keys.push(crate::string::JsString::from(self.text(name)));
                     }
                     _ => {
                         static_keys = false;
@@ -432,9 +437,12 @@ impl Compiler {
             }
             if static_keys {
                 for property in properties {
-                    match property {
+                    match self.object_property(*property) {
                         ObjectProperty::KeyValue { value, .. } => self.compile_expr(value)?,
-                        ObjectProperty::Shorthand(name) => self.emit_ident_load(name),
+                        ObjectProperty::Shorthand(name) => {
+                            let name = self.text(name);
+                            self.emit_ident_load(name);
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -450,14 +458,15 @@ impl Compiler {
         }
         self.emit(Op::NewObject);
         for property in properties {
-            match property {
+            match self.object_property(*property) {
                 ObjectProperty::Spread(expression) => {
                     self.compile_expr(expression)?;
                     self.emit(Op::ObjectSpread);
                 }
-                ObjectProperty::Shorthand(name) => {
+                ObjectProperty::Shorthand(name_id) => {
+                    let name = self.text(name_id);
                     self.emit(Op::Dup);
-                    self.compile_key_name(&PropertyName::Ident(name.clone()))?;
+                    self.compile_key_name(PropertyName::Ident(name_id))?;
                     if let Some(reference) = self.resolve(name) {
                         self.emit_get(reference.depth, reference.slot);
                     } else {
@@ -492,13 +501,13 @@ impl Compiler {
         Ok(())
     }
 
-    pub(super) fn compile_key_name(&mut self, key: &PropertyName) -> Result<(), ParseError> {
+    pub(super) fn compile_key_name(&mut self, key: PropertyName) -> Result<(), ParseError> {
         match key {
             PropertyName::Ident(value) | PropertyName::String(value) => {
-                self.push_string(value);
+                self.push_string(self.text(value));
             }
             PropertyName::Number(value) => {
-                self.push_string(&format_number(*value));
+                self.push_string(&format_number(value));
             }
             PropertyName::Computed(expression) => {
                 self.compile_expr(expression)?;
@@ -507,13 +516,10 @@ impl Compiler {
         Ok(())
     }
 
-    pub(super) fn compile_member_key(
-        &mut self,
-        property: &MemberProperty,
-    ) -> Result<(), ParseError> {
+    pub(super) fn compile_member_key(&mut self, property: MemberProperty) -> Result<(), ParseError> {
         match property {
             MemberProperty::Ident(name) => {
-                self.push_string(name);
+                self.push_string(self.text(name));
             }
             MemberProperty::Computed(expression) => {
                 self.compile_expr(expression)?;
@@ -524,21 +530,13 @@ impl Compiler {
 
     pub(super) fn compile_optional_member(
         &mut self,
-        object: &Expr,
-        property: &MemberProperty,
+        object: ExprId,
+        property: MemberProperty,
     ) -> Result<(), ParseError> {
         self.compile_expr(object)?;
         self.emit(Op::Dup);
         let nullish_jump = self.emit_jump(Op::JumpIfNullishKeep(0));
-        match property {
-            MemberProperty::Ident(name) => {
-                self.emit_get_prop_const(name);
-            }
-            MemberProperty::Computed(expression) => {
-                self.compile_expr(expression)?;
-                self.emit(Op::GetProp);
-            }
-        }
+        self.compile_property_read(property)?;
         let end_jump = self.emit_jump(Op::Jump(0));
         let nullish = self.position();
         self.patch_jump(nullish_jump, nullish);
@@ -550,32 +548,39 @@ impl Compiler {
         Ok(())
     }
 
-    pub(super) fn compile_optional_member_call(
-        &mut self,
-        object: &Expr,
-        property: &MemberProperty,
-        arguments: &[Argument],
-        has_spread: bool,
-    ) -> Result<(), ParseError> {
-        self.compile_expr(object)?;
-        self.emit(Op::Dup);
-        let nullish_jump = self.emit_jump(Op::JumpIfNullishKeep(0));
-        self.emit(Op::Dup);
+    /// `object.prop` / `object[expr]` with the object already on the stack.
+    fn compile_property_read(&mut self, property: MemberProperty) -> Result<(), ParseError> {
         match property {
             MemberProperty::Ident(name) => {
-                self.emit_get_prop_const(name);
+                self.emit_get_prop_const(self.text(name));
             }
             MemberProperty::Computed(expression) => {
                 self.compile_expr(expression)?;
                 self.emit(Op::GetProp);
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn compile_optional_member_call(
+        &mut self,
+        object: ExprId,
+        property: MemberProperty,
+        arguments: ListId,
+        has_spread: bool,
+    ) -> Result<(), ParseError> {
+        self.compile_expr(object)?;
+        self.emit(Op::Dup);
+        let nullish_jump = self.emit_jump(Op::JumpIfNullishKeep(0));
+        self.emit(Op::Dup);
+        self.compile_property_read(property)?;
         if has_spread {
             self.compile_arguments_array(arguments)?;
             self.emit(Op::CallMethodSpread);
         } else {
+            let arguments = self.list(arguments);
             for argument in arguments {
-                if let Argument::Expr(expression) = argument {
+                if let Argument::Expr(expression) = unpack_argument(*argument) {
                     self.compile_expr(expression)?;
                 }
             }
@@ -594,35 +599,28 @@ impl Compiler {
 
     pub(super) fn compile_optional_call(
         &mut self,
-        callee: &Expr,
-        arguments: &[Argument],
+        callee: ExprId,
+        arguments: ListId,
         has_spread: bool,
     ) -> Result<(), ParseError> {
         if let ExprKind::Member {
             object,
             property,
             optional: false,
-        } = &callee.kind
+        } = self.expr_kind(callee)
         {
             self.compile_expr(object)?;
             self.emit(Op::Dup);
-            match property {
-                MemberProperty::Ident(name) => {
-                    self.emit_get_prop_const(name);
-                }
-                MemberProperty::Computed(expression) => {
-                    self.compile_expr(expression)?;
-                    self.emit(Op::GetProp);
-                }
-            }
+            self.compile_property_read(property)?;
             self.emit(Op::Dup);
             let nullish_jump = self.emit_jump(Op::JumpIfNullishKeep(0));
             if has_spread {
                 self.compile_arguments_array(arguments)?;
                 self.emit(Op::CallMethodSpread);
             } else {
+                let arguments = self.list(arguments);
                 for argument in arguments {
-                    if let Argument::Expr(expression) = argument {
+                    if let Argument::Expr(expression) = unpack_argument(*argument) {
                         self.compile_expr(expression)?;
                     }
                 }
@@ -646,8 +644,9 @@ impl Compiler {
             self.compile_arguments_array(arguments)?;
             self.emit(Op::CallSpread);
         } else {
+            let arguments = self.list(arguments);
             for argument in arguments {
-                if let Argument::Expr(expression) = argument {
+                if let Argument::Expr(expression) = unpack_argument(*argument) {
                     self.compile_expr(expression)?;
                 }
             }
@@ -666,21 +665,21 @@ impl Compiler {
 
     pub(super) fn compile_call(
         &mut self,
-        callee: &Expr,
-        arguments: &[Argument],
+        callee: ExprId,
+        arguments: ListId,
         is_new: bool,
         optional: bool,
         discard: bool,
     ) -> Result<(), ParseError> {
-        let has_spread = arguments
-            .iter()
-            .any(|argument| matches!(argument, Argument::Spread(_)));
+        let argument_list = self.list(arguments);
+        let has_spread = argument_list.iter().any(|argument| *argument & 1 == 1);
+        let callee_kind = self.expr_kind(callee);
         if optional {
             if let ExprKind::Member {
                 object,
                 property,
                 optional: true,
-            } = &callee.kind
+            } = callee_kind
             {
                 return self.compile_optional_member_call(object, property, arguments, has_spread);
             }
@@ -688,11 +687,11 @@ impl Compiler {
         }
         if !is_new
             && self.super_allowed
-            && let ExprKind::Ident(name) = &callee.kind
-            && name == "super"
+            && let ExprKind::Ident(name) = callee_kind
+            && self.text(name) == "super"
         {
             self.compile_arguments(arguments)?;
-            self.emit(Op::SuperCall(arguments.len() as u16));
+            self.emit(Op::SuperCall(argument_list.len() as u16));
             if discard {
                 self.emit(Op::Pop);
             }
@@ -703,16 +702,17 @@ impl Compiler {
                 object,
                 property,
                 optional: true,
-            } = &callee.kind
+            } = callee_kind
         {
             return self.compile_optional_member_call(object, property, arguments, has_spread);
         }
         if !is_new
             && let ExprKind::Member {
                 object, property, ..
-            } = &callee.kind
+            } = callee_kind
         {
-            if matches!(&object.kind, ExprKind::Ident(name) if name == "super")
+            let object_kind = self.expr_kind(object);
+            if matches!(object_kind, ExprKind::Ident(name) if self.text(name) == "super")
                 && self.super_allowed
             {
                 self.compile_member_key(property)?;
@@ -720,12 +720,12 @@ impl Compiler {
                     self.compile_arguments_array(arguments)?;
                     self.emit(Op::CallSuperMethodSpread);
                 } else {
-                    for argument in arguments {
-                        if let Argument::Expr(expression) = argument {
+                    for argument in argument_list {
+                        if let Argument::Expr(expression) = unpack_argument(*argument) {
                             self.compile_expr(expression)?;
                         }
                     }
-                    self.emit(Op::CallSuperMethod(arguments.len() as u16));
+                    self.emit(Op::CallSuperMethod(argument_list.len() as u16));
                     if discard {
                         self.emit(Op::Pop);
                     }
@@ -737,16 +737,17 @@ impl Compiler {
             // resolution order stays observably identical.
             if !has_spread
                 && let MemberProperty::Ident(name) = property
-                && arguments.iter().all(|argument| match argument {
-                    Argument::Expr(expression) => expr_is_stable(expression),
+                && argument_list.iter().all(|argument| match unpack_argument(*argument) {
+                    Argument::Expr(expression) => expr_is_stable(self.ast, expression),
                     Argument::Spread(_) => false,
                 })
             {
-                match &object.kind {
+                let name = self.text(name);
+                match object_kind {
                     ExprKind::Ident(object_name) => {
-                        if let Some(reference) = self.resolve(object_name) {
-                            for argument in arguments {
-                                if let Argument::Expr(expression) = argument {
+                        if let Some(reference) = self.resolve(self.text(object_name)) {
+                            for argument in argument_list {
+                                if let Argument::Expr(expression) = unpack_argument(*argument) {
                                     self.compile_expr(expression)?;
                                 }
                             }
@@ -758,7 +759,7 @@ impl Compiler {
                                     slot: reference.slot,
                                     key,
                                     cache,
-                                    argc: arguments.len() as u16,
+                                    argc: argument_list.len() as u16,
                                 });
                             } else {
                                 self.emit(Op::CallVarMethodConst {
@@ -766,15 +767,15 @@ impl Compiler {
                                     slot: reference.slot,
                                     key,
                                     cache,
-                                    argc: arguments.len() as u16,
+                                    argc: argument_list.len() as u16,
                                 });
                             }
                             return Ok(());
                         }
                     }
                     ExprKind::This => {
-                        for argument in arguments {
-                            if let Argument::Expr(expression) = argument {
+                        for argument in argument_list {
+                            if let Argument::Expr(expression) = unpack_argument(*argument) {
                                 self.compile_expr(expression)?;
                             }
                         }
@@ -784,13 +785,13 @@ impl Compiler {
                             self.emit(Op::CallThisMethodConstDiscard {
                                 key,
                                 cache,
-                                argc: arguments.len() as u16,
+                                argc: argument_list.len() as u16,
                             });
                         } else {
                             self.emit(Op::CallThisMethodConst {
                                 key,
                                 cache,
-                                argc: arguments.len() as u16,
+                                argc: argument_list.len() as u16,
                             });
                         }
                         return Ok(());
@@ -800,15 +801,7 @@ impl Compiler {
             }
             self.compile_expr(object)?;
             self.emit(Op::Dup);
-            match property {
-                MemberProperty::Ident(name) => {
-                    self.emit_get_prop_const(name);
-                }
-                MemberProperty::Computed(expression) => {
-                    self.compile_expr(expression)?;
-                    self.emit(Op::GetProp);
-                }
-            }
+            self.compile_property_read(property)?;
             if has_spread {
                 self.compile_arguments_array(arguments)?;
                 self.emit(Op::CallMethodSpread);
@@ -816,15 +809,15 @@ impl Compiler {
                     self.emit(Op::Pop);
                 }
             } else {
-                for argument in arguments {
-                    if let Argument::Expr(expression) = argument {
+                for argument in argument_list {
+                    if let Argument::Expr(expression) = unpack_argument(*argument) {
                         self.compile_expr(expression)?;
                     }
                 }
                 self.emit(if discard {
-                    Op::CallMethodDiscard(arguments.len() as u16)
+                    Op::CallMethodDiscard(argument_list.len() as u16)
                 } else {
-                    Op::CallMethod(arguments.len() as u16)
+                    Op::CallMethod(argument_list.len() as u16)
                 });
             }
             return Ok(());
@@ -841,17 +834,17 @@ impl Compiler {
                 self.emit(Op::Pop);
             }
         } else {
-            for argument in arguments {
-                if let Argument::Expr(expression) = argument {
+            for argument in argument_list {
+                if let Argument::Expr(expression) = unpack_argument(*argument) {
                     self.compile_expr(expression)?;
                 }
             }
             self.emit(if is_new {
-                Op::New(arguments.len() as u16)
+                Op::New(argument_list.len() as u16)
             } else if discard {
-                Op::CallDiscard(arguments.len() as u16)
+                Op::CallDiscard(argument_list.len() as u16)
             } else {
-                Op::Call(arguments.len() as u16)
+                Op::Call(argument_list.len() as u16)
             });
         }
         Ok(())
@@ -862,23 +855,20 @@ impl Compiler {
     /// evaluates to `undefined`.
     pub(super) fn compile_optional_chain(
         &mut self,
-        expression: &Expr,
+        expression: ExprId,
         delete: bool,
     ) -> Result<(), ParseError> {
-        self.span = expression.span;
+        self.span = self.expr_span(expression);
         let mut links = Vec::new();
         let mut base = expression;
         loop {
-            match &base.kind {
+            match self.expr_kind(base) {
                 ExprKind::Member {
                     object,
                     property,
                     optional,
                 } => {
-                    links.push(ChainLink::Member {
-                        property,
-                        optional: *optional,
-                    });
+                    links.push(ChainLink::Member { property, optional });
                     base = object;
                 }
                 ExprKind::Call {
@@ -886,10 +876,7 @@ impl Compiler {
                     arguments,
                     optional,
                 } => {
-                    links.push(ChainLink::Call {
-                        arguments,
-                        optional: *optional,
-                    });
+                    links.push(ChainLink::Call { arguments, optional });
                     base = callee;
                 }
                 _ => break,
@@ -933,19 +920,19 @@ impl Compiler {
     ) -> Result<(), ParseError> {
         let mut index = 0;
         while index < links.len() {
-            match &links[index] {
+            match links[index] {
                 ChainLink::Member { property, optional } => {
                     let method = matches!(links.get(index + 1), Some(ChainLink::Call { .. }));
-                    self.chain_member(property, *optional, method, short, end_jumps)?;
+                    self.chain_member(property, optional, method, short, end_jumps)?;
                     if method {
                         let ChainLink::Call {
                             arguments,
                             optional,
-                        } = &links[index + 1]
+                        } = links[index + 1]
                         else {
                             unreachable!()
                         };
-                        self.chain_call(arguments, *optional, true, short, end_jumps)?;
+                        self.chain_call(arguments, optional, true, short, end_jumps)?;
                         index += 2;
                     } else {
                         index += 1;
@@ -955,7 +942,7 @@ impl Compiler {
                     arguments,
                     optional,
                 } => {
-                    self.chain_call(arguments, *optional, false, short, end_jumps)?;
+                    self.chain_call(arguments, optional, false, short, end_jumps)?;
                     index += 1;
                 }
             }
@@ -968,7 +955,7 @@ impl Compiler {
     /// short-circuits.
     fn chain_delete_tail(
         &mut self,
-        property: &MemberProperty,
+        property: MemberProperty,
         optional: bool,
         end_jumps: &mut Vec<usize>,
     ) -> Result<(), ParseError> {
@@ -995,7 +982,7 @@ impl Compiler {
 
     fn chain_member(
         &mut self,
-        property: &MemberProperty,
+        property: MemberProperty,
         optional: bool,
         keep_receiver: bool,
         short: bool,
@@ -1023,25 +1010,18 @@ impl Compiler {
 
     fn emit_member_read(
         &mut self,
-        property: &MemberProperty,
+        property: MemberProperty,
         keep_receiver: bool,
     ) -> Result<(), ParseError> {
         if keep_receiver {
             self.emit(Op::Dup);
         }
-        match property {
-            MemberProperty::Ident(name) => self.emit_get_prop_const(name),
-            MemberProperty::Computed(expression) => {
-                self.compile_expr(expression)?;
-                self.emit(Op::GetProp);
-            }
-        }
-        Ok(())
+        self.compile_property_read(property)
     }
 
     fn chain_call(
         &mut self,
-        arguments: &[Argument],
+        arguments: ListId,
         optional: bool,
         is_method: bool,
         short: bool,
@@ -1071,12 +1051,11 @@ impl Compiler {
 
     fn emit_call_arguments(
         &mut self,
-        arguments: &[Argument],
+        arguments: ListId,
         is_method: bool,
     ) -> Result<(), ParseError> {
-        let has_spread = arguments
-            .iter()
-            .any(|argument| matches!(argument, Argument::Spread(_)));
+        let argument_list = self.list(arguments);
+        let has_spread = argument_list.iter().any(|argument| *argument & 1 == 1);
         if has_spread {
             self.compile_arguments_array(arguments)?;
             self.emit(if is_method {
@@ -1085,15 +1064,15 @@ impl Compiler {
                 Op::CallSpread
             });
         } else {
-            for argument in arguments {
-                if let Argument::Expr(expression) = argument {
+            for argument in argument_list {
+                if let Argument::Expr(expression) = unpack_argument(*argument) {
                     self.compile_expr(expression)?;
                 }
             }
             self.emit(if is_method {
-                Op::CallMethod(arguments.len() as u16)
+                Op::CallMethod(argument_list.len() as u16)
             } else {
-                Op::Call(arguments.len() as u16)
+                Op::Call(argument_list.len() as u16)
             });
         }
         Ok(())
@@ -1102,9 +1081,10 @@ impl Compiler {
     /// `local.prop` / `this.prop` superinstruction: emits the fused read and
     /// returns `Some(true)` when it applies. No operand ordering concerns
     /// exist for pure reads.
-    fn try_fused_member_read(&mut self, object: &Expr, name: &str) -> Option<bool> {
-        match &object.kind {
+    fn try_fused_member_read(&mut self, object: ExprId, name: &str) -> Option<bool> {
+        match self.expr_kind(object) {
             ExprKind::Ident(object_name) => {
+                let object_name = self.text(object_name);
                 if let Some(reference) = self.resolve(object_name) {
                     let key = self.string_constant(name);
                     let cache = self.add_prop_cache();
@@ -1138,9 +1118,9 @@ impl Compiler {
         }
     }
 
-    pub(super) fn compile_arguments(&mut self, arguments: &[Argument]) -> Result<(), ParseError> {
-        for argument in arguments {
-            match argument {
+    pub(super) fn compile_arguments(&mut self, arguments: ListId) -> Result<(), ParseError> {
+        for argument in self.list(arguments) {
+            match unpack_argument(*argument) {
                 Argument::Expr(expression) => self.compile_expr(expression)?,
                 Argument::Spread(_) => {
                     return Err(self.error("Spread argument outside call"));
@@ -1152,11 +1132,11 @@ impl Compiler {
 
     pub(super) fn compile_arguments_array(
         &mut self,
-        arguments: &[Argument],
+        arguments: ListId,
     ) -> Result<(), ParseError> {
         self.emit(Op::NewArray(0));
-        for argument in arguments {
-            match argument {
+        for argument in self.list(arguments) {
+            match unpack_argument(*argument) {
                 Argument::Expr(expression) => {
                     self.compile_expr(expression)?;
                     self.emit(Op::ArrayPush);
@@ -1170,7 +1150,7 @@ impl Compiler {
         Ok(())
     }
 
-    pub(super) fn compile_unary(&mut self, op: UnaryOp, argument: &Expr) -> Result<(), ParseError> {
+    pub(super) fn compile_unary(&mut self, op: UnaryOp, argument: ExprId) -> Result<(), ParseError> {
         match op {
             UnaryOp::Plus => {
                 self.compile_expr(argument)?;
@@ -1189,10 +1169,10 @@ impl Compiler {
                 self.emit(Op::BitNot);
             }
             UnaryOp::TypeOf => {
-                if let ExprKind::Ident(name) = &argument.kind
-                    && self.resolve(name).is_none()
+                if let ExprKind::Ident(name) = self.expr_kind(argument)
+                    && self.resolve(self.text(name)).is_none()
                 {
-                    let name = self.string_constant(name);
+                    let name = self.string_constant(self.text(name));
                     self.emit(Op::TypeOfGlobal(name));
                     return Ok(());
                 }
@@ -1204,11 +1184,11 @@ impl Compiler {
                 self.emit(Op::Pop);
                 self.emit(Op::Undefined);
             }
-            UnaryOp::Delete => match &argument.kind {
+            UnaryOp::Delete => match self.expr_kind(argument) {
                 ExprKind::Member {
                     object, property, ..
                 } => {
-                    if expr_has_optional(argument) && !chain_has_super(argument) {
+                    if self.expr_has_optional(argument) && !self.chain_has_super(argument) {
                         self.compile_optional_chain(argument, true)?;
                     } else {
                         self.compile_expr(object)?;
@@ -1217,9 +1197,8 @@ impl Compiler {
                     }
                 }
                 ExprKind::Ident(name) => {
-                    if let Some(reference) = self.resolve(name) {
-                        let _ = reference;
-                    } else {
+                    let name = self.text(name);
+                    if self.resolve(name).is_none() {
                         let name = self.string_constant(name);
                         self.emit(Op::DeleteGlobal(name));
                         return Ok(());
@@ -1240,15 +1219,16 @@ impl Compiler {
         &mut self,
         op: UpdateOp,
         prefix: bool,
-        argument: &Expr,
+        argument: ExprId,
     ) -> Result<(), ParseError> {
         let delta = if matches!(op, UpdateOp::Increment) {
             1.0
         } else {
             -1.0
         };
-        match &argument.kind {
+        match self.expr_kind(argument) {
             ExprKind::Ident(name) => {
+                let name = self.text(name);
                 if let Some(reference) = self.resolve(name) {
                     self.emit(if delta > 0.0 {
                         Op::IncVar {
@@ -1286,12 +1266,14 @@ impl Compiler {
     pub(super) fn compile_assignment(
         &mut self,
         op: AssignOp,
-        target: &Expr,
-        value: &Expr,
+        target: ExprId,
+        value: ExprId,
     ) -> Result<(), ParseError> {
-        match &target.kind {
+        match self.expr_kind(target) {
             ExprKind::Ident(name) => {
+                let name = self.text(name);
                 let reference = self.resolve(name);
+                let value_kind = self.expr_kind(value);
                 if op == AssignOp::Assign {
                     self.compile_expr(value)?;
                     self.emit(Op::Dup);
@@ -1333,9 +1315,9 @@ impl Compiler {
                     return Ok(());
                 }
                 if op == AssignOp::Add
-                    && let ExprKind::Ident(source) = &value.kind
+                    && let ExprKind::Ident(source) = value_kind
                     && let Some(dst) = reference
-                    && let Some(src) = self.resolve(source)
+                    && let Some(src) = self.resolve(self.text(source))
                 {
                     self.emit(Op::AddVar {
                         dst_depth: dst.depth,
@@ -1348,8 +1330,8 @@ impl Compiler {
                 if let Some(kind) = assign_binary_kind(op)
                     && let Some(dst) = reference
                 {
-                    if let ExprKind::Ident(source) = &value.kind
-                        && let Some(src) = self.resolve(source)
+                    if let ExprKind::Ident(source) = value_kind
+                        && let Some(src) = self.resolve(self.text(source))
                     {
                         self.emit(Op::BinaryVar {
                             op: kind,
@@ -1360,8 +1342,8 @@ impl Compiler {
                         });
                         return Ok(());
                     }
-                    if let ExprKind::Literal(Literal::Number(number)) = &value.kind {
-                        let value = self.number_constant(*number);
+                    if let ExprKind::Literal(Literal::Number(number)) = value_kind {
+                        let value = self.number_constant(number);
                         self.emit(Op::BinaryVarConstStore {
                             op: kind,
                             depth: dst.depth,
@@ -1376,7 +1358,6 @@ impl Compiler {
                 self.emit(assign_binary_op(op));
                 self.emit(Op::Dup);
                 self.store_ident(name, BindingMode::Auto);
-                let _ = reference;
             }
             ExprKind::Member {
                 object, property, ..
@@ -1386,11 +1367,11 @@ impl Compiler {
                 }
                 if op == AssignOp::Assign
                     && let MemberProperty::Computed(index) = property
-                    && let ExprKind::Ident(object_name) = &object.kind
-                    && let ExprKind::Ident(index_name) = &index.kind
-                    && let Some(object_ref) = self.resolve(object_name)
-                    && let Some(index_ref) = self.resolve(index_name)
-                    && expr_is_stable(value)
+                    && let ExprKind::Ident(object_name) = self.expr_kind(object)
+                    && let ExprKind::Ident(index_name) = self.expr_kind(index)
+                    && let Some(object_ref) = self.resolve(self.text(object_name))
+                    && let Some(index_ref) = self.resolve(self.text(index_name))
+                    && expr_is_stable(self.ast, value)
                 {
                     self.compile_expr(value)?;
                     self.emit(Op::SetIndexVar {
@@ -1405,11 +1386,12 @@ impl Compiler {
                 // guarded by value stability so evaluation order is intact.
                 if op == AssignOp::Assign
                     && let MemberProperty::Ident(name) = property
-                    && expr_is_stable(value)
+                    && expr_is_stable(self.ast, value)
                 {
-                    match &object.kind {
+                    let name = self.text(name);
+                    match self.expr_kind(object) {
                         ExprKind::Ident(object_name) => {
-                            if let Some(reference) = self.resolve(object_name) {
+                            if let Some(reference) = self.resolve(self.text(object_name)) {
                                 self.compile_expr(value)?;
                                 let key = self.string_constant(name);
                                 let cache = self.add_prop_cache();
@@ -1434,6 +1416,7 @@ impl Compiler {
                 }
                 self.compile_expr(object)?;
                 if let MemberProperty::Ident(name) = property {
+                    let name = self.text(name);
                     if op == AssignOp::Assign {
                         self.compile_expr(value)?;
                         self.emit_set_prop_const(name, false);
@@ -1464,9 +1447,7 @@ impl Compiler {
                 }
                 self.compile_expr(value)?;
                 self.emit(Op::Dup);
-                let pattern = expression_to_pattern(target)
-                    .ok_or_else(|| self.error("Invalid destructuring target"))?;
-                self.bind_pattern(&pattern, BindingMode::Auto)?;
+                self.bind_expression_pattern(target, BindingMode::Auto)?;
             }
             _ => return Err(self.error("Invalid assignment target")),
         }
@@ -1480,9 +1461,9 @@ impl Compiler {
     fn compile_logical_member_assignment(
         &mut self,
         op: AssignOp,
-        object: &Expr,
-        property: &MemberProperty,
-        value: &Expr,
+        object: ExprId,
+        property: MemberProperty,
+        value: ExprId,
     ) -> Result<(), ParseError> {
         self.compile_expr(object)?;
         let (object_depth, object_slot) = self.alloc_temp();
@@ -1498,7 +1479,9 @@ impl Compiler {
 
         self.emit_get(object_depth, object_slot);
         match property {
-            MemberProperty::Ident(name) => self.emit_get_prop_const(name),
+            MemberProperty::Ident(name) => {
+                self.emit_get_prop_const(self.text(name));
+            }
             MemberProperty::Computed(_) => {
                 let (depth, slot) = key.expect("computed member has a key");
                 self.emit_get(depth, slot);
@@ -1538,9 +1521,9 @@ impl Compiler {
         &mut self,
         object_depth: u16,
         object_slot: u16,
-        property: &MemberProperty,
+        property: MemberProperty,
         key: Option<(u16, u16)>,
-        value: &Expr,
+        value: ExprId,
     ) -> Result<(), ParseError> {
         self.compile_expr(value)?;
         let (value_depth, value_slot) = self.alloc_temp();
@@ -1551,7 +1534,9 @@ impl Compiler {
         }
         self.emit_get(value_depth, value_slot);
         match property {
-            MemberProperty::Ident(name) => self.emit_set_prop_const(name, false),
+            MemberProperty::Ident(name) => {
+                self.emit_set_prop_const(self.text(name), false);
+            }
             MemberProperty::Computed(_) => self.emit(Op::SetProp),
         }
         Ok(())
@@ -1559,11 +1544,11 @@ impl Compiler {
 
     pub(super) fn compile_assignment_target_store(
         &mut self,
-        target: &Expr,
+        target: ExprId,
     ) -> Result<(), ParseError> {
-        match &target.kind {
+        match self.expr_kind(target) {
             ExprKind::Ident(name) => {
-                self.store_ident(name, BindingMode::Auto);
+                self.store_ident(self.text(name), BindingMode::Auto);
             }
             ExprKind::Member {
                 object, property, ..
@@ -1572,6 +1557,7 @@ impl Compiler {
                 self.emit_set(depth, slot);
                 self.compile_expr(object)?;
                 if let MemberProperty::Ident(name) = property {
+                    let name = self.text(name);
                     self.emit_get(depth, slot);
                     self.emit_set_prop_const(name, false);
                 } else {
@@ -1582,9 +1568,7 @@ impl Compiler {
                 self.emit(Op::Pop);
             }
             ExprKind::Array(_) | ExprKind::Object(_) => {
-                let pattern = expression_to_pattern(target)
-                    .ok_or_else(|| self.error("Invalid destructuring target"))?;
-                self.bind_pattern(&pattern, BindingMode::Auto)?;
+                self.bind_expression_pattern(target, BindingMode::Auto)?;
             }
             _ => return Err(self.error("Invalid assignment target")),
         }
@@ -1595,19 +1579,19 @@ impl Compiler {
     /// dedicated no-result path was emitted, avoiding the
     /// `value + Dup/Pop` round-trip for statement-level assignments and
     /// increments.
-    pub(super) fn compile_discard_expr(&mut self, expression: &Expr) -> Result<bool, ParseError> {
-        self.span = expression.span;
-        match &expression.kind {
+    pub(super) fn compile_discard_expr(&mut self, expression: ExprId) -> Result<bool, ParseError> {
+        self.span = self.expr_span(expression);
+        match self.expr_kind(expression) {
             ExprKind::Literal(_) => Ok(true),
-            ExprKind::Ident(name) => Ok(self.resolve(name).is_some()),
+            ExprKind::Ident(name) => Ok(self.resolve(self.text(name)).is_some()),
             ExprKind::Assign {
                 op: AssignOp::Assign,
                 target,
                 value,
             } => {
-                if let ExprKind::Ident(name) = &target.kind {
+                if let ExprKind::Ident(name) = self.expr_kind(target) {
                     self.compile_expr(value)?;
-                    self.store_ident(name, BindingMode::Auto);
+                    self.store_ident(self.text(name), BindingMode::Auto);
                     return Ok(true);
                 }
                 Ok(false)
@@ -1617,12 +1601,12 @@ impl Compiler {
                 target,
                 value,
             } => {
-                let ExprKind::Ident(dst) = &target.kind else {
+                let ExprKind::Ident(dst) = self.expr_kind(target) else {
                     return Ok(false);
                 };
-                if let ExprKind::Ident(src) = &value.kind
-                    && let Some(dst) = self.resolve(dst)
-                    && let Some(src) = self.resolve(src)
+                if let ExprKind::Ident(src) = self.expr_kind(value)
+                    && let Some(dst) = self.resolve(self.text(dst))
+                    && let Some(src) = self.resolve(self.text(src))
                 {
                     self.emit(Op::AddVarDiscard {
                         dst_depth: dst.depth,
@@ -1635,14 +1619,15 @@ impl Compiler {
                 Ok(false)
             }
             ExprKind::Assign { op, target, value } => {
-                let ExprKind::Ident(dst) = &target.kind else {
+                let ExprKind::Ident(dst) = self.expr_kind(target) else {
                     return Ok(false);
                 };
-                if let Some(kind) = assign_binary_kind(*op)
-                    && let Some(dst) = self.resolve(dst)
+                let value_kind = self.expr_kind(value);
+                if let Some(kind) = assign_binary_kind(op)
+                    && let Some(dst) = self.resolve(self.text(dst))
                 {
-                    if let ExprKind::Ident(src) = &value.kind
-                        && let Some(src) = self.resolve(src)
+                    if let ExprKind::Ident(src) = value_kind
+                        && let Some(src) = self.resolve(self.text(src))
                     {
                         self.emit(Op::BinaryVarDiscard {
                             op: kind,
@@ -1653,8 +1638,8 @@ impl Compiler {
                         });
                         return Ok(true);
                     }
-                    if let ExprKind::Literal(Literal::Number(number)) = &value.kind {
-                        let value = self.number_constant(*number);
+                    if let ExprKind::Literal(Literal::Number(number)) = value_kind {
+                        let value = self.number_constant(number);
                         self.emit(Op::BinaryVarConstStore {
                             op: kind,
                             depth: dst.depth,
@@ -1668,10 +1653,10 @@ impl Compiler {
                 Ok(false)
             }
             ExprKind::Update { op, argument, .. } => {
-                let ExprKind::Ident(name) = &argument.kind else {
+                let ExprKind::Ident(name) = self.expr_kind(argument) else {
                     return Ok(false);
                 };
-                let Some(reference) = self.resolve(name) else {
+                let Some(reference) = self.resolve(self.text(name)) else {
                     return Ok(false);
                 };
                 self.emit(Op::UpdateVarDiscard {
@@ -1692,16 +1677,16 @@ impl Compiler {
                 // Only unconditional calls can discard their result inside
                 // the call opcode; optional chains keep their value on the
                 // short-circuit path.
-                if *optional || callee_has_optional(callee) {
+                if optional || self.callee_has_optional(callee) {
                     return Ok(false);
                 }
                 self.compile_call(callee, arguments, false, false, true)?;
                 Ok(true)
             }
             ExprKind::Sequence(expressions) => {
-                for expression in expressions {
-                    if !self.compile_discard_expr(expression)? {
-                        self.compile_expr(expression)?;
+                for expression in self.list(expressions) {
+                    if !self.compile_discard_expr(*expression)? {
+                        self.compile_expr(*expression)?;
                         self.emit(Op::Pop);
                     }
                 }
@@ -1746,65 +1731,66 @@ impl Compiler {
             self.emit(Op::SetGlobal(name));
         }
     }
-}
 
-/// Whether a callee expression contains an optional-chain link. Such calls
-/// leave `undefined` on the short-circuit path, so they cannot use the
-/// result-dropping call opcodes.
-fn callee_has_optional(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Member {
-            object,
-            property,
-            optional,
-        } => {
-            *optional
-                || callee_has_optional(object)
-                || matches!(property, MemberProperty::Computed(inner) if callee_has_optional(inner))
+    /// Whether a callee expression contains an optional-chain link. Such calls
+    /// leave `undefined` on the short-circuit path, so they cannot use the
+    /// result-dropping call opcodes.
+    fn callee_has_optional(&self, expression: ExprId) -> bool {
+        match self.expr_kind(expression) {
+            ExprKind::Member {
+                object,
+                property,
+                optional,
+            } => {
+                optional
+                    || self.expr_has_optional(object)
+                    || matches!(property, MemberProperty::Computed(inner) if self.expr_has_optional(inner))
+            }
+            ExprKind::Call { callee, optional, .. } => {
+                optional || self.callee_has_optional(callee)
+            }
+            _ => false,
         }
-        ExprKind::Call {
-            callee, optional, ..
-        } => *optional || callee_has_optional(callee),
-        _ => false,
+    }
+
+    /// Whether this expression is (part of) an optional chain.
+    fn expr_has_optional(&self, expression: ExprId) -> bool {
+        match self.expr_kind(expression) {
+            ExprKind::Member {
+                object, optional, ..
+            } => optional || self.expr_has_optional(object),
+            ExprKind::Call { callee, optional, .. } => {
+                optional || self.expr_has_optional(callee)
+            }
+            _ => false,
+        }
+    }
+
+    /// Optional chains starting from `super` keep using the per-link path, which
+    /// already handles `super.method()`. Their `this` binding needs the receiver
+    /// rules of `CallSuperMethod`, not the generic chain call.
+    fn chain_has_super(&self, expression: ExprId) -> bool {
+        match self.expr_kind(expression) {
+            ExprKind::Member { object, .. } => {
+                matches!(self.expr_kind(object), ExprKind::Ident(name) if self.text(name) == "super")
+                    || self.chain_has_super(object)
+            }
+            ExprKind::Call { callee, .. } => self.chain_has_super(callee),
+            _ => false,
+        }
     }
 }
 
 /// One link of an optional chain, flattened from the innermost object to the
 /// outermost call.
-enum ChainLink<'a> {
+#[derive(Clone, Copy)]
+enum ChainLink {
     Member {
-        property: &'a MemberProperty,
+        property: MemberProperty,
         optional: bool,
     },
     Call {
-        arguments: &'a [Argument],
+        arguments: ListId,
         optional: bool,
     },
-}
-
-/// Whether this expression is (part of) an optional chain.
-fn expr_has_optional(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Member {
-            object, optional, ..
-        } => *optional || expr_has_optional(object),
-        ExprKind::Call {
-            callee, optional, ..
-        } => *optional || expr_has_optional(callee),
-        _ => false,
-    }
-}
-
-/// Optional chains starting from `super` keep using the per-link path, which
-/// already handles `super.method()`. Their `this` binding needs the receiver
-/// rules of `CallSuperMethod`, not the generic chain call.
-fn chain_has_super(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Member { object, .. } => {
-            matches!(&object.kind, ExprKind::Ident(name) if name == "super")
-                || chain_has_super(object)
-        }
-        ExprKind::Call { callee, .. } => chain_has_super(callee),
-        _ => false,
-    }
 }

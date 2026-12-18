@@ -2,147 +2,181 @@
 
 use super::*;
 
-impl<'a> Parser<'a> {
+impl<'a, 'b> Parser<'a, 'b> {
     /// Consume an identifier or private name in property position.
-    fn property_name_token(&mut self) -> Option<String> {
+    fn property_name_token(&mut self) -> Result<Option<StrId>, ParseError> {
         let name = match &self.current.kind {
-            TokenKind::Ident(name) | TokenKind::PrivateIdent(name) => name.clone(),
-            _ => return None,
+            TokenKind::Ident(span) => {
+                let span = *span;
+                self.ident_ref(span)?
+            }
+            TokenKind::PrivateIdent(span) => {
+                let span = *span;
+                self.private_ident_ref(span)?
+            }
+            _ => return Ok(None),
         };
-        self.advance().ok()?;
-        Some(name)
+        self.advance()?;
+        Ok(Some(name))
     }
 
-    pub(super) fn parse_expression(&mut self) -> Result<Expr, ParseError> {
+    pub(super) fn parse_expression(&mut self) -> Result<ExprId, ParseError> {
         let first = self.parse_assignment()?;
         if !self.eat_punct(Punct::Comma)? {
             return Ok(first);
         }
-        let span = first.span;
-        let mut expressions = vec![first];
+        let span = self.arena.expr_spans[first as usize];
+        let base = self.scratch.len();
+        self.scratch.push(first);
         loop {
-            expressions.push(self.parse_assignment()?);
+            let expression = self.parse_assignment()?;
+            self.scratch.push(expression);
             if !self.eat_punct(Punct::Comma)? {
                 break;
             }
         }
-        Ok(Expr {
-            kind: ExprKind::Sequence(expressions),
-            span,
-        })
+        let expressions = self.flush_list(base);
+        Ok(self
+            .arena
+            .push_expr(ExprKind::Sequence(expressions), span))
     }
 
     /// QuickJS `js_parse_assign_expr` (quickjs.c:24748).
-    pub(super) fn parse_assignment(&mut self) -> Result<Expr, ParseError> {
+    pub(super) fn parse_assignment(&mut self) -> Result<ExprId, ParseError> {
         if let Some(arrow) = self.try_parse_arrow()? {
             return Ok(arrow);
         }
         let left = self.parse_conditional()?;
-        let op = if self.current.is_punct(Punct::Assign) {
-            Some(AssignOp::Assign)
-        } else if self.current.is_punct(Punct::AddAssign) {
-            Some(AssignOp::Add)
-        } else if self.current.is_punct(Punct::SubAssign) {
-            Some(AssignOp::Sub)
-        } else if self.current.is_punct(Punct::MulAssign) {
-            Some(AssignOp::Mul)
-        } else if self.current.is_punct(Punct::DivAssign) {
-            Some(AssignOp::Div)
-        } else if self.current.is_punct(Punct::ModAssign) {
-            Some(AssignOp::Mod)
-        } else if self.current.is_punct(Punct::ExpAssign) {
-            Some(AssignOp::Exp)
-        } else if self.current.is_punct(Punct::BitAndAssign) {
-            Some(AssignOp::BitAnd)
-        } else if self.current.is_punct(Punct::BitOrAssign) {
-            Some(AssignOp::BitOr)
-        } else if self.current.is_punct(Punct::BitXorAssign) {
-            Some(AssignOp::BitXor)
-        } else if self.current.is_punct(Punct::ShlAssign) {
-            Some(AssignOp::Shl)
-        } else if self.current.is_punct(Punct::ShrAssign) {
-            Some(AssignOp::Shr)
-        } else if self.current.is_punct(Punct::UShrAssign) {
-            Some(AssignOp::UShr)
-        } else if self.current.is_punct(Punct::AndAssign) {
-            Some(AssignOp::And)
-        } else if self.current.is_punct(Punct::OrAssign) {
-            Some(AssignOp::Or)
-        } else if self.current.is_punct(Punct::NullishAssign) {
-            Some(AssignOp::Nullish)
-        } else {
-            None
+        let op = match &self.current.kind {
+            TokenKind::Punct(punct) => assign_operator(*punct),
+            _ => None,
         };
         if let Some(op) = op {
-            if !is_assignment_target(&left) {
+            if !self.is_assignment_target(left) {
                 return Err(self.error("Invalid assignment target"));
             }
             self.advance()?;
             let value = self.parse_assignment()?;
-            let span = left.span.join(value.span);
-            return Ok(Expr {
-                kind: ExprKind::Assign {
+            let span = self.arena.expr_spans[left as usize]
+                .join(self.arena.expr_spans[value as usize]);
+            return Ok(self.arena.push_expr(
+                ExprKind::Assign {
                     op,
-                    target: Box::new(left),
-                    value: Box::new(value),
+                    target: left,
+                    value,
                 },
                 span,
-            });
+            ));
         }
         Ok(left)
     }
 
-    pub(super) fn try_parse_arrow(&mut self) -> Result<Option<Expr>, ParseError> {
-        let checkpoint = (self.lexer.clone(), self.current.clone(), self.previous_line);
+    pub(super) fn try_parse_arrow(&mut self) -> Result<Option<ExprId>, ParseError> {
         let span = self.span();
-        if self.current.is_ident("async")
-            && let Some(next) = self.peek()
-            && (next.is_punct(Punct::LParen) || matches!(next.kind, TokenKind::Ident(_)))
-        {
-            self.advance()?;
-            if let Some(arrow) = self.try_parse_arrow_inner(span, true)? {
-                return Ok(Some(arrow));
+        if self.is_ident("async") {
+            let next = self.peek();
+            if next.as_ref().is_some_and(|token| {
+                token.is_punct(Punct::LParen)
+                    || matches!(&token.kind, TokenKind::Ident(_))
+            }) {
+                let checkpoint = self.checkpoint();
+                self.advance()?;
+                if let Some(arrow) = self.try_parse_arrow_inner(span, true)? {
+                    return Ok(Some(arrow));
+                }
+                self.restore(checkpoint);
             }
-            let (lexer, current, previous_line) = checkpoint;
-            self.lexer = lexer;
-            self.current = current;
-            self.previous_line = previous_line;
             return Ok(None);
         }
-        if let Ok(Some(arrow)) = self.try_parse_arrow_inner(span, false) {
-            return Ok(Some(arrow));
+        if let TokenKind::Ident(ident_span) = self.current.kind {
+            let next = self.peek();
+            if !next
+                .as_ref()
+                .is_some_and(|token| token.is_punct(Punct::Arrow))
+            {
+                return Ok(None);
+            }
+            let name = self.ident_ref(ident_span)?;
+            let param = self.arena.push_pattern(Pattern::Ident(name));
+            let base = self.scratch.len();
+            self.scratch.push(param);
+            let params = self.flush_list(base);
+            self.advance()?;
+            if !self.current.is_punct(Punct::Arrow) {
+                return Ok(None);
+            }
+            self.advance()?;
+            return Ok(Some(self.finish_arrow(span, params, false)?));
         }
-        let (lexer, current, previous_line) = checkpoint;
-        self.lexer = lexer;
-        self.current = current;
-        self.previous_line = previous_line;
-        Ok(None)
+        if self.current.is_punct(Punct::LParen) {
+            let checkpoint = self.checkpoint();
+            match self.try_parse_arrow_inner(span, false) {
+                Ok(Some(arrow)) => Ok(Some(arrow)),
+                _ => {
+                    self.restore(checkpoint);
+                    Ok(None)
+                }
+            }
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn finish_arrow(
+        &mut self,
+        span: Span,
+        params: ListId,
+        is_async: bool,
+    ) -> Result<ExprId, ParseError> {
+        let body = if self.current.is_punct(Punct::LBrace) {
+            FunctionBody::Block(self.parse_block()?)
+        } else {
+            FunctionBody::Expr(self.parse_assignment()?)
+        };
+        let function = self.arena.push_function(Function {
+            name: None,
+            params,
+            body,
+            is_arrow: true,
+            is_async,
+            is_generator: false,
+            span,
+        });
+        Ok(self.arena.push_expr(ExprKind::Arrow(function), span))
     }
 
     pub(super) fn try_parse_arrow_inner(
         &mut self,
         span: Span,
         is_async: bool,
-    ) -> Result<Option<Expr>, ParseError> {
-        let params = if let TokenKind::Ident(name) = &self.current.kind {
-            let name = name.clone();
+    ) -> Result<Option<ExprId>, ParseError> {
+        let params = if let TokenKind::Ident(ident_span) = &self.current.kind {
+            let ident_span = *ident_span;
+            let name = self.ident_ref(ident_span)?;
+            let param = self.arena.push_pattern(Pattern::Ident(name));
+            let base = self.scratch.len();
+            self.scratch.push(param);
+            let params = self.flush_list(base);
             self.advance()?;
-            vec![Pattern::Ident(name)]
+            params
         } else if self.current.is_punct(Punct::LParen) {
             self.advance()?;
-            let mut params = Vec::new();
+            let base = self.scratch.len();
             while !self.current.is_punct(Punct::RParen) {
                 if self.eat_punct(Punct::Ellipsis)? {
-                    params.push(Pattern::Rest(Box::new(self.parse_binding_pattern()?)));
+                    let inner = self.parse_binding_pattern()?;
+                    let rest = self.arena.push_pattern(Pattern::Rest(inner));
+                    self.scratch.push(rest);
                     break;
                 }
-                params.push(self.parse_binding_pattern_with_default()?);
+                let param = self.parse_binding_pattern_with_default()?;
+                self.scratch.push(param);
                 if !self.eat_punct(Punct::Comma)? {
                     break;
                 }
             }
             self.expect_punct(Punct::RParen)?;
-            params
+            self.flush_list(base)
         } else {
             return Ok(None);
         };
@@ -150,26 +184,10 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.advance()?;
-        let body = if self.current.is_punct(Punct::LBrace) {
-            FunctionBody::Block(self.parse_block()?)
-        } else {
-            FunctionBody::Expr(Box::new(self.parse_assignment()?))
-        };
-        Ok(Some(Expr {
-            kind: ExprKind::Arrow(Rc::new(Function {
-                name: None,
-                params,
-                body,
-                is_arrow: true,
-                is_async,
-                is_generator: false,
-                span,
-            })),
-            span,
-        }))
+        Ok(Some(self.finish_arrow(span, params, is_async)?))
     }
 
-    pub(super) fn parse_conditional(&mut self) -> Result<Expr, ParseError> {
+    pub(super) fn parse_conditional(&mut self) -> Result<ExprId, ParseError> {
         let test = self.parse_binary(0)?;
         if !self.eat_punct(Punct::Question)? {
             return Ok(test);
@@ -177,22 +195,23 @@ impl<'a> Parser<'a> {
         let consequent = self.parse_assignment()?;
         self.expect_punct(Punct::Colon)?;
         let alternate = self.parse_assignment()?;
-        let span = test.span.join(alternate.span);
-        Ok(Expr {
-            kind: ExprKind::Conditional {
-                test: Box::new(test),
-                consequent: Box::new(consequent),
-                alternate: Box::new(alternate),
+        let span = self.arena.expr_spans[test as usize]
+            .join(self.arena.expr_spans[alternate as usize]);
+        Ok(self.arena.push_expr(
+            ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
             },
             span,
-        })
+        ))
     }
 
     /// Precedence-climbing equivalent of QuickJS' layered `js_parse_*_expr`
     /// functions; the operator table is shared with `js_parse_expr` (24732).
-    pub(super) fn parse_binary(&mut self, minimum_precedence: u8) -> Result<Expr, ParseError> {
+    pub(super) fn parse_binary(&mut self, minimum_precedence: u8) -> Result<ExprId, ParseError> {
         let mut left = self.parse_unary()?;
-        while let Some((precedence, operator)) = binary_operator(&self.current) {
+        while let Some((precedence, operator)) = binary_operator(&self.current, self.source) {
             if precedence < minimum_precedence {
                 break;
             }
@@ -206,78 +225,78 @@ impl<'a> Parser<'a> {
                 precedence + 1
             };
             let right = self.parse_binary(right_minimum)?;
-            let span = left.span.join(right.span);
+            let span = self.arena.expr_spans[left as usize]
+                .join(self.arena.expr_spans[right as usize]);
             left = match operator {
-                BinaryKind::Binary(op) => Expr {
-                    kind: ExprKind::Binary {
+                BinaryKind::Binary(op) => self.arena.push_expr(
+                    ExprKind::Binary {
                         op,
-                        left: Box::new(left),
-                        right: Box::new(right),
+                        left,
+                        right,
                     },
                     span,
-                },
-                BinaryKind::Logical(op) => Expr {
-                    kind: ExprKind::Logical {
+                ),
+                BinaryKind::Logical(op) => self.arena.push_expr(
+                    ExprKind::Logical {
                         op,
-                        left: Box::new(left),
-                        right: Box::new(right),
+                        left,
+                        right,
                     },
                     span,
-                },
+                ),
             };
         }
         Ok(left)
     }
 
     /// QuickJS `js_parse_unary` (quickjs.c:24750).
-    pub(super) fn parse_unary(&mut self) -> Result<Expr, ParseError> {
+    pub(super) fn parse_unary(&mut self) -> Result<ExprId, ParseError> {
         let span = self.span();
-        let op = if self.current.is_punct(Punct::Plus) {
-            Some(UnaryOp::Plus)
-        } else if self.current.is_punct(Punct::Minus) {
-            Some(UnaryOp::Minus)
-        } else if self.current.is_punct(Punct::Not) {
-            Some(UnaryOp::Not)
-        } else if self.current.is_punct(Punct::BitNot) {
-            Some(UnaryOp::BitNot)
-        } else if self.current.is_ident("typeof") {
-            Some(UnaryOp::TypeOf)
-        } else if self.current.is_ident("void") {
-            Some(UnaryOp::Void)
-        } else if self.current.is_ident("delete") {
-            Some(UnaryOp::Delete)
-        } else {
-            None
+        let op = match &self.current.kind {
+            TokenKind::Punct(Punct::Plus) => Some(UnaryOp::Plus),
+            TokenKind::Punct(Punct::Minus) => Some(UnaryOp::Minus),
+            TokenKind::Punct(Punct::Not) => Some(UnaryOp::Not),
+            TokenKind::Punct(Punct::BitNot) => Some(UnaryOp::BitNot),
+            TokenKind::Ident(ident_span) => {
+                let ident_span = *ident_span;
+                if self.ident_span_eq(ident_span, "typeof") {
+                    Some(UnaryOp::TypeOf)
+                } else if self.ident_span_eq(ident_span, "void") {
+                    Some(UnaryOp::Void)
+                } else if self.ident_span_eq(ident_span, "delete") {
+                    Some(UnaryOp::Delete)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
         if let Some(op) = op {
             self.advance()?;
             let argument = self.parse_unary()?;
-            let span = span.join(argument.span);
-            return Ok(Expr {
-                kind: ExprKind::Unary {
+            let span = span.join(self.arena.expr_spans[argument as usize]);
+            return Ok(self.arena.push_expr(
+                ExprKind::Unary {
                     op,
-                    argument: Box::new(argument),
+                    argument,
                 },
                 span,
-            });
+            ));
         }
-        if self.current.is_ident("await") {
+        if self.is_ident("await") {
             self.advance()?;
             let argument = self.parse_unary()?;
-            let span = span.join(argument.span);
-            return Ok(Expr {
-                kind: ExprKind::Await(Box::new(argument)),
-                span,
-            });
+            let span = span.join(self.arena.expr_spans[argument as usize]);
+            return Ok(self.arena.push_expr(ExprKind::Await(argument), span));
         }
-        if self.current.is_ident("yield") && self.yield_allowed {
+        if self.is_ident("yield") && self.yield_allowed {
             // `yield` and `yield*` (ES2022 15.5.2): the operand requires no
             // line terminator, like `js_parse_assign_expr2` (quickjs.c:28240).
             let yield_line = self.current.line;
             self.advance()?;
             let delegate = self.eat_punct(Punct::Star)?;
             let same_line = self.current.line == yield_line;
-            let terminator = matches!(self.current.kind, TokenKind::Eof)
+            let terminator = matches!(&self.current.kind, TokenKind::Eof)
                 || self.current.is_punct(Punct::Semicolon)
                 || self.current.is_punct(Punct::RParen)
                 || self.current.is_punct(Punct::RBracket)
@@ -285,18 +304,18 @@ impl<'a> Parser<'a> {
                 || self.current.is_punct(Punct::Comma)
                 || self.current.is_punct(Punct::Colon);
             let argument = if delegate || (same_line && !terminator) {
-                Some(Box::new(self.parse_assignment()?))
+                Some(self.parse_assignment()?)
             } else {
                 None
             };
-            return Ok(Expr {
-                kind: if delegate {
+            return Ok(self.arena.push_expr(
+                if delegate {
                     ExprKind::YieldStar(argument.expect("yield* requires an operand"))
                 } else {
                     ExprKind::Yield(argument)
                 },
                 span,
-            });
+            ));
         }
         if self.current.is_punct(Punct::Inc) || self.current.is_punct(Punct::Dec) {
             let op = if self.current.is_punct(Punct::Inc) {
@@ -306,20 +325,20 @@ impl<'a> Parser<'a> {
             };
             self.advance()?;
             let argument = self.parse_unary()?;
-            let span = span.join(argument.span);
-            return Ok(Expr {
-                kind: ExprKind::Update {
+            let span = span.join(self.arena.expr_spans[argument as usize]);
+            return Ok(self.arena.push_expr(
+                ExprKind::Update {
                     op,
                     prefix: true,
-                    argument: Box::new(argument),
+                    argument,
                 },
                 span,
-            });
+            ));
         }
         self.parse_postfix()
     }
 
-    pub(super) fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
+    pub(super) fn parse_postfix(&mut self) -> Result<ExprId, ParseError> {
         let mut expression = self.parse_left_hand_side()?;
         if (self.current.is_punct(Punct::Inc) || self.current.is_punct(Punct::Dec))
             && self.current.line == self.previous_line
@@ -330,23 +349,23 @@ impl<'a> Parser<'a> {
                 UpdateOp::Decrement
             };
             self.advance()?;
-            let span = expression.span;
-            expression = Expr {
-                kind: ExprKind::Update {
+            let span = self.arena.expr_spans[expression as usize];
+            expression = self.arena.push_expr(
+                ExprKind::Update {
                     op,
                     prefix: false,
-                    argument: Box::new(expression),
+                    argument: expression,
                 },
                 span,
-            };
+            );
         }
         Ok(expression)
     }
 
     /// QuickJS `js_parse_postfix_expr` / `js_parse_left_hand_side_expr`
     /// (quickjs.c:25381 and 25391), including member/call chaining.
-    pub(super) fn parse_left_hand_side(&mut self) -> Result<Expr, ParseError> {
-        let mut expression = if self.current.is_ident("new") {
+    pub(super) fn parse_left_hand_side(&mut self) -> Result<ExprId, ParseError> {
+        let mut expression = if self.is_ident("new") {
             self.parse_new()?
         } else {
             self.parse_primary()?
@@ -360,61 +379,62 @@ impl<'a> Parser<'a> {
                     self.allow_in = previous_allow_in;
                     let property = property?;
                     self.expect_punct(Punct::RBracket)?;
-                    let span = expression.span.join(property.span);
-                    expression = Expr {
-                        kind: ExprKind::Member {
-                            object: Box::new(expression),
-                            property: MemberProperty::Computed(Box::new(property)),
+                    let span = self.arena.expr_spans[expression as usize]
+                        .join(self.arena.expr_spans[property as usize]);
+                    expression = self.arena.push_expr(
+                        ExprKind::Member {
+                            object: expression,
+                            property: MemberProperty::Computed(property),
                             optional: true,
                         },
                         span,
-                    };
+                    );
                 } else if self.current.is_punct(Punct::LParen) {
                     let arguments = self.parse_arguments()?;
-                    let span = expression.span;
-                    expression = Expr {
-                        kind: ExprKind::Call {
-                            callee: Box::new(expression),
+                    let span = self.arena.expr_spans[expression as usize];
+                    expression = self.arena.push_expr(
+                        ExprKind::Call {
+                            callee: expression,
                             arguments,
                             optional: true,
                         },
                         span,
-                    };
+                    );
                 } else {
-                    let name = self.property_name_token().ok_or_else(|| {
+                    let name = self.property_name_token()?.ok_or_else(|| {
                         self.error(format!(
                             "Expected property name, found {}",
-                            self.current.description()
+                            self.description()
                         ))
                     })?;
-                    let span = expression.span;
-                    expression = Expr {
-                        kind: ExprKind::Member {
-                            object: Box::new(expression),
+                    let span = self.arena.expr_spans[expression as usize];
+                    expression = self.arena.push_expr(
+                        ExprKind::Member {
+                            object: expression,
                             property: MemberProperty::Ident(name),
                             optional: true,
                         },
                         span,
-                    };
+                    );
                 }
                 continue;
             }
             if self.eat_punct(Punct::Dot)? {
-                let name = self.property_name_token().ok_or_else(|| {
+                let name = self.property_name_token()?.ok_or_else(|| {
                     self.error(format!(
                         "Expected property name, found {}",
-                        self.current.description()
+                        self.description()
                     ))
                 })?;
-                let span = expression.span;
-                expression = Expr {
-                    kind: ExprKind::Member {
-                        object: Box::new(expression),
+                let span = self.arena.expr_spans[expression as usize];
+                expression = self.arena.push_expr(
+                    ExprKind::Member {
+                        object: expression,
                         property: MemberProperty::Ident(name),
                         optional: false,
                     },
                     span,
-                };
+                );
                 continue;
             }
             if self.eat_punct(Punct::LBracket)? {
@@ -424,43 +444,45 @@ impl<'a> Parser<'a> {
                 self.allow_in = previous_allow_in;
                 let property = property?;
                 self.expect_punct(Punct::RBracket)?;
-                let span = expression.span.join(property.span);
-                expression = Expr {
-                    kind: ExprKind::Member {
-                        object: Box::new(expression),
-                        property: MemberProperty::Computed(Box::new(property)),
+                let span = self.arena.expr_spans[expression as usize]
+                    .join(self.arena.expr_spans[property as usize]);
+                expression = self.arena.push_expr(
+                    ExprKind::Member {
+                        object: expression,
+                        property: MemberProperty::Computed(property),
                         optional: false,
                     },
                     span,
-                };
+                );
                 continue;
             }
             if self.current.is_punct(Punct::LParen) {
                 let arguments = self.parse_arguments()?;
-                let span = expression.span;
-                expression = Expr {
-                    kind: ExprKind::Call {
-                        callee: Box::new(expression),
+                let span = self.arena.expr_spans[expression as usize];
+                expression = self.arena.push_expr(
+                    ExprKind::Call {
+                        callee: expression,
                         arguments,
                         optional: false,
                     },
                     span,
-                };
+                );
                 continue;
             }
             if let TokenKind::Template(template) = &self.current.kind {
-                let template = template.clone();
+                let template = Rc::clone(template);
                 self.advance()?;
+                let quasis = self.template_quasis(&template)?;
                 let expressions = self.parse_template_expressions(&template)?;
-                let span = expression.span;
-                expression = Expr {
-                    kind: ExprKind::TaggedTemplate {
-                        tag: Box::new(expression),
-                        quasis: template.quasis,
+                let span = self.arena.expr_spans[expression as usize];
+                expression = self.arena.push_expr(
+                    ExprKind::TaggedTemplate {
+                        tag: expression,
+                        quasis,
                         expressions,
                     },
                     span,
-                };
+                );
                 continue;
             }
             break;
@@ -468,20 +490,20 @@ impl<'a> Parser<'a> {
         Ok(expression)
     }
 
-    pub(super) fn parse_new(&mut self) -> Result<Expr, ParseError> {
+    pub(super) fn parse_new(&mut self) -> Result<ExprId, ParseError> {
         let span = self.span();
         self.expect_ident("new")?;
         if self.eat_punct(Punct::Dot)? {
             let name = self.binding_ident()?;
-            if name == "target" {
-                return Ok(Expr {
-                    kind: ExprKind::Literal(Literal::Undefined),
+            if self.string_value_eq(name, "target") {
+                return Ok(self.arena.push_expr(
+                    ExprKind::Literal(Literal::Undefined),
                     span,
-                });
+                ));
             }
             return Err(self.error("Invalid new expression"));
         }
-        let callee = if self.current.is_ident("new") {
+        let callee = if self.is_ident("new") {
             self.parse_new()?
         } else {
             self.parse_primary()?
@@ -489,33 +511,34 @@ impl<'a> Parser<'a> {
         let mut callee = callee;
         loop {
             if self.eat_punct(Punct::Dot)? {
-                let name = self.property_name_token().ok_or_else(|| {
+                let name = self.property_name_token()?.ok_or_else(|| {
                     self.error(format!(
                         "Expected property name, found {}",
-                        self.current.description()
+                        self.description()
                     ))
                 })?;
-                let span = callee.span;
-                callee = Expr {
-                    kind: ExprKind::Member {
-                        object: Box::new(callee),
+                let span = self.arena.expr_spans[callee as usize];
+                callee = self.arena.push_expr(
+                    ExprKind::Member {
+                        object: callee,
                         property: MemberProperty::Ident(name),
                         optional: false,
                     },
                     span,
-                };
+                );
             } else if self.eat_punct(Punct::LBracket)? {
                 let property = self.parse_expression()?;
                 self.expect_punct(Punct::RBracket)?;
-                let span = callee.span.join(property.span);
-                callee = Expr {
-                    kind: ExprKind::Member {
-                        object: Box::new(callee),
-                        property: MemberProperty::Computed(Box::new(property)),
+                let span = self.arena.expr_spans[callee as usize]
+                    .join(self.arena.expr_spans[property as usize]);
+                callee = self.arena.push_expr(
+                    ExprKind::Member {
+                        object: callee,
+                        property: MemberProperty::Computed(property),
                         optional: false,
                     },
                     span,
-                };
+                );
             } else {
                 break;
             }
@@ -523,30 +546,31 @@ impl<'a> Parser<'a> {
         let arguments = if self.current.is_punct(Punct::LParen) {
             self.parse_arguments()?
         } else {
-            Vec::new()
+            ListId::EMPTY
         };
-        let span = span.join(callee.span);
-        Ok(Expr {
-            kind: ExprKind::New {
-                callee: Box::new(callee),
+        let span = span.join(self.arena.expr_spans[callee as usize]);
+        Ok(self.arena.push_expr(
+            ExprKind::New {
+                callee,
                 arguments,
             },
             span,
-        })
+        ))
     }
 
-    pub(super) fn parse_arguments(&mut self) -> Result<Vec<Argument>, ParseError> {
+    pub(super) fn parse_arguments(&mut self) -> Result<ListId, ParseError> {
         self.expect_punct(Punct::LParen)?;
         let previous_allow_in = self.allow_in;
         self.allow_in = true;
-        let mut arguments = Vec::new();
+        let base = self.scratch.len();
         let result: Result<(), ParseError> = (|| {
             while !self.current.is_punct(Punct::RParen) {
-                if self.eat_punct(Punct::Ellipsis)? {
-                    arguments.push(Argument::Spread(self.parse_assignment()?));
+                let argument = if self.eat_punct(Punct::Ellipsis)? {
+                    Argument::Spread(self.parse_assignment()?)
                 } else {
-                    arguments.push(Argument::Expr(self.parse_assignment()?));
-                }
+                    Argument::Expr(self.parse_assignment()?)
+                };
+                self.scratch.push(pack_argument(argument));
                 if !self.eat_punct(Punct::Comma)? {
                     break;
                 }
@@ -556,116 +580,122 @@ impl<'a> Parser<'a> {
         })();
         self.allow_in = previous_allow_in;
         result?;
-        Ok(arguments)
+        Ok(self.flush_list(base))
     }
 
-    pub(super) fn parse_primary(&mut self) -> Result<Expr, ParseError> {
+    pub(super) fn parse_primary(&mut self) -> Result<ExprId, ParseError> {
         let span = self.span();
-        if self.current.is_ident("function") {
+        if self.is_ident("function") {
             let function = self.parse_function_expression(false)?;
-            return Ok(Expr {
-                kind: ExprKind::Function(function),
-                span,
-            });
+            return Ok(self
+                .arena
+                .push_expr(ExprKind::Function(function), span));
         }
-        if self.current.is_ident("async")
+        if self.is_ident("async")
             && let Some(next) = self.peek()
-            && next.is_ident("function")
+            && self.token_is_ident(&next, "function")
         {
             self.advance()?;
             let function = self.parse_function_expression(true)?;
-            return Ok(Expr {
-                kind: ExprKind::Function(function),
-                span,
-            });
+            return Ok(self
+                .arena
+                .push_expr(ExprKind::Function(function), span));
         }
-        if self.current.is_ident("class") {
+        if self.is_ident("class") {
             let class = self.parse_class(false)?;
-            return Ok(Expr {
-                kind: ExprKind::Class(class),
-                span,
-            });
+            return Ok(self.arena.push_expr(ExprKind::Class(class), span));
         }
         match &self.current.kind {
             TokenKind::Number(value) => {
                 let value = *value;
                 self.advance()?;
-                Ok(Expr {
-                    kind: ExprKind::Literal(Literal::Number(value)),
+                Ok(self.arena.push_expr(
+                    ExprKind::Literal(Literal::Number(value)),
                     span,
-                })
+                ))
             }
-            TokenKind::String(value) => {
-                let value = value.clone();
+            TokenKind::String(string_span) => {
+                let string_span = *string_span;
+                let value = self.string_ref(string_span)?;
                 self.advance()?;
-                Ok(Expr {
-                    kind: ExprKind::Literal(Literal::String(value)),
+                Ok(self.arena.push_expr(
+                    ExprKind::Literal(Literal::String(value)),
                     span,
-                })
+                ))
             }
             TokenKind::Punct(Punct::Slash | Punct::DivAssign) => {
-                let kind = self.lexer.rescan_regex(self.current.start)?;
+                self.peeked = None;
+                let kind = self.lexer.rescan_regex(
+                    self.current.start,
+                    self.current.line,
+                    self.current.column,
+                )?;
                 let TokenKind::Regex { source, flags } = kind else {
                     return Err(self.error("Invalid regular expression"));
                 };
-                self.current.kind = TokenKind::Regex {
-                    source: source.clone(),
-                    flags: flags.clone(),
-                };
+                let source = self.arena.add_span_string(source.start, source.end);
+                let flags = self.arena.add_span_string(flags.start, flags.end);
                 self.current.end = self.lexer.offset();
                 self.advance()?;
-                Ok(Expr {
-                    kind: ExprKind::Literal(Literal::Regex { source, flags }),
+                Ok(self.arena.push_expr(
+                    ExprKind::Literal(Literal::Regex { source, flags }),
                     span,
-                })
+                ))
             }
             TokenKind::Template(template) => {
-                let template = template.clone();
+                let template = Rc::clone(template);
                 self.advance()?;
+                let quasis = self.template_quasis(&template)?;
                 let expressions = self.parse_template_expressions(&template)?;
-                Ok(Expr {
-                    kind: ExprKind::Template {
-                        quasis: template.quasis,
+                Ok(self.arena.push_expr(
+                    ExprKind::Template {
+                        quasis,
                         expressions,
                     },
                     span,
-                })
+                ))
             }
-            TokenKind::PrivateIdent(name) => {
+            TokenKind::PrivateIdent(ident_span) => {
                 // A bare private name is only meaningful as the left operand
                 // of `#name in object`; lower it to its internal key.
-                let name = name.clone();
+                let ident_span = *ident_span;
+                let name = self.private_ident_ref(ident_span)?;
                 self.advance()?;
-                Ok(Expr {
-                    kind: ExprKind::Literal(Literal::String(name)),
+                Ok(self.arena.push_expr(
+                    ExprKind::Literal(Literal::String(name)),
                     span,
-                })
+                ))
             }
-            TokenKind::Ident(name) => {
-                let name = name.clone();
-                self.advance()?;
-                match name.as_str() {
-                    "true" => Ok(Expr {
-                        kind: ExprKind::Literal(Literal::Bool(true)),
+            TokenKind::Ident(ident_span) => {
+                let ident_span = *ident_span;
+                if self.ident_span_eq(ident_span, "true") {
+                    self.advance()?;
+                    return Ok(self.arena.push_expr(
+                        ExprKind::Literal(Literal::Bool(true)),
                         span,
-                    }),
-                    "false" => Ok(Expr {
-                        kind: ExprKind::Literal(Literal::Bool(false)),
-                        span,
-                    }),
-                    "null" => Ok(Expr {
-                        kind: ExprKind::Literal(Literal::Null),
-                        span,
-                    }),
-                    "this" => Ok(Expr {
-                        kind: ExprKind::This,
-                        span,
-                    }),
-                    _ => Ok(Expr {
-                        kind: ExprKind::Ident(name),
-                        span,
-                    }),
+                    ));
                 }
+                if self.ident_span_eq(ident_span, "false") {
+                    self.advance()?;
+                    return Ok(self.arena.push_expr(
+                        ExprKind::Literal(Literal::Bool(false)),
+                        span,
+                    ));
+                }
+                if self.ident_span_eq(ident_span, "null") {
+                    self.advance()?;
+                    return Ok(self.arena.push_expr(
+                        ExprKind::Literal(Literal::Null),
+                        span,
+                    ));
+                }
+                if self.ident_span_eq(ident_span, "this") {
+                    self.advance()?;
+                    return Ok(self.arena.push_expr(ExprKind::This, span));
+                }
+                let name = self.ident_ref(ident_span)?;
+                self.advance()?;
+                Ok(self.arena.push_expr(ExprKind::Ident(name), span))
             }
             TokenKind::Punct(Punct::LParen) => {
                 self.advance()?;
@@ -679,54 +709,59 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Punct(Punct::LBracket) => self.parse_array_literal(),
             TokenKind::Punct(Punct::LBrace) => self.parse_object_literal(),
-            _ => Err(self.error(format!("Unexpected token {}", self.current.description()))),
+            _ => Err(self.error(format!("Unexpected token {}", self.description()))),
         }
     }
 
     /// QuickJS `js_parse_array_literal` (quickjs.c:26098).
-    pub(super) fn parse_array_literal(&mut self) -> Result<Expr, ParseError> {
+    pub(super) fn parse_array_literal(&mut self) -> Result<ExprId, ParseError> {
         let span = self.span();
         self.expect_punct(Punct::LBracket)?;
-        let mut elements = Vec::new();
+        let base = self.scratch.len();
         while !self.current.is_punct(Punct::RBracket) {
             if self.eat_punct(Punct::Comma)? {
-                elements.push(ArrayElement::Hole);
+                self.scratch
+                    .push(pack_array_element(ArrayElement::Hole));
                 continue;
             }
-            if self.eat_punct(Punct::Ellipsis)? {
-                elements.push(ArrayElement::Spread(self.parse_assignment()?));
+            let element = if self.eat_punct(Punct::Ellipsis)? {
+                ArrayElement::Spread(self.parse_assignment()?)
             } else {
-                elements.push(ArrayElement::Expr(self.parse_assignment()?));
-            }
+                ArrayElement::Expr(self.parse_assignment()?)
+            };
+            self.scratch.push(pack_array_element(element));
             if !self.eat_punct(Punct::Comma)? {
                 break;
             }
         }
         self.expect_punct(Punct::RBracket)?;
-        Ok(Expr {
-            kind: ExprKind::Array(elements),
-            span,
-        })
+        let elements = self.flush_list(base);
+        Ok(self.arena.push_expr(ExprKind::Array(elements), span))
     }
 
     /// QuickJS `js_parse_object_literal` (quickjs.c:25264).
-    pub(super) fn parse_object_literal(&mut self) -> Result<Expr, ParseError> {
+    pub(super) fn parse_object_literal(&mut self) -> Result<ExprId, ParseError> {
         let span = self.span();
         self.expect_punct(Punct::LBrace)?;
-        let mut properties = Vec::new();
+        let base = self.scratch.len();
         while !self.current.is_punct(Punct::RBrace) {
             if self.eat_punct(Punct::Ellipsis)? {
-                properties.push(ObjectProperty::Spread(self.parse_assignment()?));
+                let value = self.parse_assignment()?;
+                let index = self.arena.object_properties.len() as u32;
+                self.arena
+                    .object_properties
+                    .push(ObjectProperty::Spread(value));
+                self.scratch.push(index);
                 if !self.eat_punct(Punct::Comma)? {
                     break;
                 }
                 continue;
             }
             let mut is_async = false;
-            if self.current.is_ident("async")
+            if self.is_ident("async")
                 && let Some(next) = self.peek()
                 && (matches!(
-                    next.kind,
+                    &next.kind,
                     TokenKind::Ident(_) | TokenKind::String(_) | TokenKind::Number(_)
                 ) || next.is_punct(Punct::LBracket)
                     || next.is_punct(Punct::Star))
@@ -735,7 +770,7 @@ impl<'a> Parser<'a> {
                 is_async = true;
             }
             let mut kind = MethodKind::Method;
-            if self.current.is_ident("get") {
+            if self.is_ident("get") {
                 if let Some(next) = self.peek()
                     && !next.is_punct(Punct::LParen)
                     && !next.is_punct(Punct::Colon)
@@ -743,7 +778,7 @@ impl<'a> Parser<'a> {
                     self.advance()?;
                     kind = MethodKind::Getter;
                 }
-            } else if self.current.is_ident("set")
+            } else if self.is_ident("set")
                 && let Some(next) = self.peek()
                 && !next.is_punct(Punct::LParen)
                 && !next.is_punct(Punct::Colon)
@@ -753,47 +788,32 @@ impl<'a> Parser<'a> {
             }
             let generator = self.eat_punct(Punct::Star)?;
             let key = self.parse_property_name()?;
-            if self.current.is_punct(Punct::LParen) {
-                let function = self.parse_method(key.clone(), true, generator, is_async)?;
-                properties.push(ObjectProperty::Method {
+            let property = if self.current.is_punct(Punct::LParen) {
+                let function = self.parse_method(key, true, generator, is_async)?;
+                ObjectProperty::Method {
                     key,
                     function,
                     kind,
-                });
+                }
             } else if self.eat_punct(Punct::Colon)? {
                 let value = self.parse_assignment()?;
-                properties.push(ObjectProperty::KeyValue { key, value });
+                ObjectProperty::KeyValue { key, value }
             } else {
-                let name = match &key {
-                    PropertyName::Ident(name) => name.clone(),
+                let name = match key {
+                    PropertyName::Ident(name) => name,
                     _ => return Err(self.error("Invalid shorthand property")),
                 };
-                properties.push(ObjectProperty::Shorthand(name));
-            }
+                ObjectProperty::Shorthand(name)
+            };
+            let index = self.arena.object_properties.len() as u32;
+            self.arena.object_properties.push(property);
+            self.scratch.push(index);
             if !self.eat_punct(Punct::Comma)? {
                 break;
             }
         }
         self.expect_punct(Punct::RBrace)?;
-        Ok(Expr {
-            kind: ExprKind::Object(properties),
-            span,
-        })
-    }
-
-    pub(super) fn parse_template_expressions(
-        &mut self,
-        template: &TemplateToken,
-    ) -> Result<Vec<Expr>, ParseError> {
-        let mut expressions = Vec::new();
-        for source in &template.expressions {
-            let mut parser = Parser::new(source)?;
-            let expression = parser.parse_expression()?;
-            if !matches!(parser.current.kind, TokenKind::Eof) {
-                return Err(parser.error("Unexpected token in template expression"));
-            }
-            expressions.push(expression);
-        }
-        Ok(expressions)
+        let properties = self.flush_list(base);
+        Ok(self.arena.push_expr(ExprKind::Object(properties), span))
     }
 }

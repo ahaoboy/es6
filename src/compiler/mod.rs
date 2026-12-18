@@ -105,9 +105,9 @@ enum BindingMode {
 pub const MODULE_EXPORTS_BINDING: &str = "__module_exports__";
 
 pub fn compile_program(program: &Program) -> Result<Rc<FunctionDef>, ParseError> {
-    let mut compiler = Compiler::new(true, Vec::new(), "<eval>".into());
-    compiler.compile_script(&program.body)?;
-    let strict = has_use_strict(&program.body);
+    let mut compiler = Compiler::new(program, true, Vec::new(), "<eval>".into());
+    compiler.compile_script(program.body)?;
+    let strict = has_use_strict(program, program.body);
     let def = compiler.finish("<eval>", 0, false, false, false, strict);
     // Top-level bytecode is an acyclic compile-time tree; it stays `Rc` and
     // does not participate in tracing.
@@ -121,24 +121,37 @@ pub fn compile_program(program: &Program) -> Result<Rc<FunctionDef>, ParseError>
 /// equivalent of wrapping the source in `(function (exports) { ... })`, which
 /// keeps top-level `var`/`let`/`const` private to the module — the role
 /// `JSModuleDef` plays in QuickJS (quickjs.c:4381).
-pub fn compile_module(program: &Program) -> Result<Rc<FunctionDef>, ParseError> {
-    let mut compiler = Compiler::new(false, Vec::new(), "<module>".into());
-    compiler.strict = true;
+pub fn compile_module(program: &mut Program) -> Result<Rc<FunctionDef>, ParseError> {
+    let name = program.add_static_string("<module>");
+    let exports = program.add_static_string(MODULE_EXPORTS_BINDING);
+    let param = program.push_pattern(Pattern::Ident(exports));
+    let params = program.push_list(&[param]);
     let function = Function {
-        name: Some("<module>".into()),
-        params: vec![Pattern::Ident(MODULE_EXPORTS_BINDING.into())],
-        body: FunctionBody::Block(program.body.clone()),
+        name: Some(name),
+        params,
+        body: FunctionBody::Block(program.body),
         is_arrow: false,
         is_async: false,
         is_generator: false,
         span: Span::default(),
     };
-    let def = compiler.compile_function(&function, false, false, false)?;
+    let mut compiler = Compiler::new(program, true, Vec::new(), "<module>".into());
+    compiler.strict = true;
+    let def = compiler.compile_function(function, false, false, false)?;
     Ok(def)
 }
 
-pub fn compile_function_source(function: &Function) -> Result<Rc<FunctionDef>, ParseError> {
-    let mut compiler = Compiler::new(false, Vec::new(), function.name.clone().unwrap_or_default());
+pub fn compile_function_source(
+    program: &Program,
+    function: FunctionId,
+) -> Result<Rc<FunctionDef>, ParseError> {
+    let function = program.function(function);
+    let name = function
+        .name
+        .map(|name| program.str(name))
+        .unwrap_or_default()
+        .to_owned();
+    let mut compiler = Compiler::new(program, false, Vec::new(), name);
     let def = compiler.compile_function(function, false, false, false)?;
     Ok(def)
 }
@@ -146,7 +159,8 @@ pub fn compile_function_source(function: &Function) -> Result<Rc<FunctionDef>, P
 /// Scope-resolving bytecode emitter. The two-level scope model corresponds to
 /// QuickJS' `JSFunctionDef` + `JSVarDef`/`closure_var` bookkeeping and its
 /// `emit_op` helpers (quickjs.c:24059).
-struct Compiler {
+struct Compiler<'a> {
+    ast: &'a Program,
     code: Vec<Op>,
     positions: Vec<u32>,
     span: Span,
@@ -162,7 +176,7 @@ struct Compiler {
     breakables: Vec<BreakContext>,
     loops: Vec<LoopContext>,
     try_depth: usize,
-    finally_stack: Vec<Vec<Stmt>>,
+    finally_stack: Vec<ListId>,
     temp_counter: usize,
     simple_params: u16,
     source_name: String,
@@ -175,9 +189,15 @@ struct Compiler {
     pending_label: Option<String>,
 }
 
-impl Compiler {
-    fn new(script: bool, captured_frames: Vec<ScopeFrame>, source_name: String) -> Self {
+impl<'a> Compiler<'a> {
+    fn new(
+        ast: &'a Program,
+        script: bool,
+        captured_frames: Vec<ScopeFrame>,
+        source_name: String,
+    ) -> Self {
         Self {
+            ast,
             code: Vec::new(),
             positions: Vec::new(),
             span: Span::default(),
@@ -254,6 +274,70 @@ impl Compiler {
             column: 0,
             offset: 0,
         }
+    }
+
+    fn text(&self, id: StrId) -> &'a str {
+        self.ast.str(id)
+    }
+
+    fn stmt_kind(&self, id: StmtId) -> StmtKind {
+        self.ast.stmt_kind(id)
+    }
+
+    fn stmt_span(&self, id: StmtId) -> Span {
+        self.ast.stmt_span(id)
+    }
+
+    fn expr_kind(&self, id: ExprId) -> ExprKind {
+        self.ast.expr_kind(id)
+    }
+
+    fn expr_span(&self, id: ExprId) -> Span {
+        self.ast.expr_span(id)
+    }
+
+    fn list(&self, id: ListId) -> &'a [u32] {
+        self.ast.list(id)
+    }
+
+    fn function(&self, id: FunctionId) -> Function {
+        self.ast.function(id)
+    }
+
+    fn class(&self, id: ClassId) -> ClassDecl {
+        self.ast.class(id)
+    }
+
+    fn pattern(&self, id: PatternId) -> Pattern {
+        self.ast.pattern(id)
+    }
+
+    fn object_property(&self, id: u32) -> ObjectProperty {
+        self.ast.object_property(id)
+    }
+
+    fn object_pattern_property(&self, id: u32) -> ObjectPatternProperty {
+        self.ast.object_pattern_property(id)
+    }
+
+    fn class_element(&self, id: u32) -> ClassElement {
+        self.ast.class_element(id)
+    }
+
+    fn var_declarator(&self, id: u32) -> VarDeclarator {
+        self.ast.var_declarator(id)
+    }
+
+    fn import_specifier(&self, id: u32) -> ImportSpecifier {
+        self.ast.import_specifier(id)
+    }
+
+    fn export_specifier(&self, id: u32) -> ExportSpecifier {
+        self.ast.export_specifier(id)
+    }
+
+    fn switch_case(&self, id: u32) -> SwitchCase {
+        self.ast.switch_case(id)
     }
 
     fn emit(&mut self, op: Op) {
@@ -392,66 +476,77 @@ impl Compiler {
         self.script && self.local_frames.len() == 1
     }
 
-    fn compile_script(&mut self, statements: &[Stmt]) -> Result<(), ParseError> {
+    fn compile_script(&mut self, statements: ListId) -> Result<(), ParseError> {
         self.local_frames[0].captured_names =
-            Rc::new(crate::compiler::helpers::nested_references(statements));
+            Rc::new(crate::compiler::helpers::nested_references(
+                self.ast, statements,
+            ));
+        let list = self.list(statements);
         // ES module imports are evaluated before the body of the module.
-        for statement in statements {
-            if let StmtKind::Import(import) = &statement.kind {
+        for statement in list {
+            if let StmtKind::Import(import) = self.stmt_kind(*statement) {
                 self.compile_import(import)?;
             }
         }
         // Global `var` bindings are hoisted and initialized to undefined before
         // any statement runs; function declarations overwrite them afterwards.
-        for name in collect_var_names(statements) {
+        for name in collect_var_names(self.ast, statements) {
             self.emit(Op::Undefined);
             let name = self.string_constant(&name);
             self.emit(Op::SetGlobal(name));
         }
         self.hoist_functions(statements, true)?;
-        for (index, statement) in statements.iter().enumerate() {
-            if matches!(statement.kind, StmtKind::Function(_) | StmtKind::Import(_)) {
+        for (index, statement) in list.iter().enumerate() {
+            if matches!(
+                self.stmt_kind(*statement),
+                StmtKind::Function(_) | StmtKind::Import(_)
+            ) {
                 continue;
             }
-            if index + 1 == statements.len()
-                && let StmtKind::Expr(expression) = &statement.kind
+            if index + 1 == list.len()
+                && let StmtKind::Expr(expression) = self.stmt_kind(*statement)
             {
                 self.compile_expr(expression)?;
                 self.emit(Op::Return);
                 return Ok(());
             }
-            self.compile_statement(statement)?;
+            self.compile_statement(*statement)?;
         }
         self.emit(Op::Undefined);
         self.emit(Op::Return);
         Ok(())
     }
 
-    fn compile_function_body(&mut self, statements: &[Stmt]) -> Result<(), ParseError> {
+    fn compile_function_body(&mut self, statements: ListId) -> Result<(), ParseError> {
         // Only reachable for module bodies: imports are evaluated before any
         // statement, exactly like `compile_script` hoists them.
-        for statement in statements {
-            if let StmtKind::Import(import) = &statement.kind {
+        let list = self.list(statements);
+        for statement in list {
+            if let StmtKind::Import(import) = self.stmt_kind(*statement) {
                 self.compile_import(import)?;
             }
         }
         self.hoist_functions(statements, false)?;
-        for statement in statements {
-            if matches!(statement.kind, StmtKind::Function(_) | StmtKind::Import(_)) {
+        for statement in list {
+            if matches!(
+                self.stmt_kind(*statement),
+                StmtKind::Function(_) | StmtKind::Import(_)
+            ) {
                 continue;
             }
-            self.compile_statement(statement)?;
+            self.compile_statement(*statement)?;
         }
         Ok(())
     }
 
     pub(super) fn compile_child_function(
         &mut self,
-        function: &Function,
+        function: FunctionId,
         is_constructor: bool,
         super_allowed: bool,
         is_declaration: bool,
     ) -> Result<Rc<FunctionDef>, ParseError> {
+        let function = self.function(function);
         let def = self.compile_function(function, is_constructor, super_allowed, is_declaration)?;
         if def.use_env {
             self.needs_env_link = true;
@@ -461,7 +556,7 @@ impl Compiler {
 
     fn compile_function(
         &mut self,
-        function: &Function,
+        function: Function,
         is_constructor: bool,
         super_allowed: bool,
         is_declaration: bool,
@@ -472,22 +567,29 @@ impl Compiler {
         for frame in &mut captured_frames {
             frame.captured_any = Rc::new(Cell::new(false));
         }
-        let mut child = Compiler::new(false, captured_frames, self.source_name.clone());
+        let mut child = Compiler::new(
+            self.ast,
+            false,
+            captured_frames,
+            self.source_name.clone(),
+        );
         child.local_frames[0].captured_names = Rc::new(
-            crate::compiler::helpers::nested_references_body(&function.body),
+            crate::compiler::helpers::nested_references_body(self.ast, function.body),
         );
         child.super_allowed = super_allowed;
         child.strict = self.strict
-            || match &function.body {
-                FunctionBody::Block(statements) => has_use_strict(statements),
+            || match function.body {
+                FunctionBody::Block(statements) => has_use_strict(self.ast, statements),
                 FunctionBody::Expr(_) => false,
             };
-        for param in &function.params {
-            for name in pattern_names(param) {
+        for param in self.list(function.params) {
+            let param = *param;
+            for name in pattern_names(self.ast, param) {
                 child.local_frames[0].declare(&name);
             }
         }
-        let uses_arguments = !function.is_arrow && function_uses_arguments(function);
+        let uses_arguments = !function.is_arrow
+            && function_body_uses_arguments(self.ast, function.body);
         if uses_arguments {
             child.local_frames[0].declare("arguments");
             let slot = child.local_frames[0].slot_ref("arguments");
@@ -501,19 +603,20 @@ impl Compiler {
         // enclosing scope, so they skip the per-call binding.
         if !is_declaration
             && !function.is_arrow
-            && let Some(name) = &function.name
-            && !name.is_empty()
+            && let Some(name) = function.name
+            && !self.text(name).is_empty()
         {
+            let name = self.text(name);
             child.local_frames[0].declare(name);
             let slot = child.local_frames[0].slot_ref(name);
             child.emit(Op::Callee);
             child.emit(Op::SetVar { depth: 0, slot });
         }
-        if let FunctionBody::Block(statements) = &function.body {
-            for name in collect_var_names(statements) {
+        if let FunctionBody::Block(statements) = function.body {
+            for name in collect_var_names(self.ast, statements) {
                 child.local_frames[0].declare(&name);
             }
-            for name in collect_direct_bindings(statements) {
+            for name in collect_direct_bindings(self.ast, statements) {
                 child.local_frames[0].declare(&name);
             }
         }
@@ -521,17 +624,21 @@ impl Compiler {
         // frame prologue (Frame::begin), removing one dispatch per
         // parameter; anything after the first non-simple parameter keeps the
         // bytecode path (defaults, patterns, rest).
-        let simple_params = function
-            .params
-            .iter()
-            .take_while(|param| matches!(param, Pattern::Ident(_)))
-            .count() as u16;
+        let mut simple_params = 0u16;
+        for param in self.list(function.params) {
+            if matches!(self.pattern(*param), Pattern::Ident(_)) {
+                simple_params += 1;
+            } else {
+                break;
+            }
+        }
         child.simple_params = simple_params;
-        for (index, param) in function.params.iter().enumerate() {
+        for (index, param) in self.list(function.params).iter().enumerate() {
+            let param = *param;
             if (index as u16) < simple_params {
                 continue;
             }
-            match param {
+            match self.pattern(param) {
                 Pattern::Rest(inner) => {
                     child.emit(Op::RestArgs(index as u16));
                     child.bind_pattern(inner, BindingMode::Auto)?;
@@ -542,7 +649,7 @@ impl Compiler {
                 }
             }
         }
-        match &function.body {
+        match function.body {
             FunctionBody::Block(statements) => {
                 child.compile_function_body(statements)?;
             }
@@ -553,13 +660,15 @@ impl Compiler {
         }
         let name = function
             .name
-            .clone()
-            .unwrap_or_else(|| "<anonymous>".into());
+            .map(|name| self.text(name))
+            .unwrap_or_else(|| "<anonymous>");
         let mut length = 0u32;
-        for param in &function.params {
-            match param {
+        for param in self.list(function.params) {
+            match self.pattern(*param) {
                 Pattern::Ident(_) => length += 1,
-                Pattern::Assign { target, .. } if matches!(**target, Pattern::Ident(_)) => {
+                Pattern::Assign { target, .. }
+                    if matches!(self.pattern(target), Pattern::Ident(_)) =>
+                {
                     length += 1
                 }
                 _ => break,
@@ -571,7 +680,7 @@ impl Compiler {
         let is_strict = child.strict;
         let _ = is_constructor;
         Ok(Rc::new(child.finish(
-            &name,
+            name,
             length,
             is_arrow,
             is_async,
@@ -582,15 +691,16 @@ impl Compiler {
 
     fn hoist_functions(
         &mut self,
-        statements: &[Stmt],
+        statements: ListId,
         _script_scope: bool,
     ) -> Result<(), ParseError> {
-        for statement in statements {
-            let function = match &statement.kind {
+        let list = self.list(statements);
+        for statement in list {
+            let function = match self.stmt_kind(*statement) {
                 StmtKind::Function(function) => Some(function),
                 // `export function f() {}` hoists like a plain declaration.
-                StmtKind::Export(export) => match &export.kind {
-                    ExportKind::Declaration(inner) => match &inner.kind {
+                StmtKind::Export(export) => match export.kind {
+                    ExportKind::Declaration(inner) => match self.stmt_kind(inner) {
                         StmtKind::Function(function) => Some(function),
                         _ => None,
                     },
@@ -601,9 +711,10 @@ impl Compiler {
             let Some(function) = function else {
                 continue;
             };
-            let Some(name) = &function.name else {
+            let Some(name) = self.function(function).name else {
                 continue;
             };
+            let name = self.text(name);
             let def = self.compile_child_function(function, false, false, true)?;
             let constant = self.add_constant(Constant::Function(def));
             self.emit(Op::Closure(constant));

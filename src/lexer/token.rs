@@ -1,5 +1,13 @@
 //! Token types. The token set mirrors the `TOK_*` enum of QuickJS
 //! (quickjs.c:22100).
+//!
+//! Tokens are span-based: identifiers, strings, templates and regexps keep
+//! source offsets instead of owning decoded `String`s. Decoding only happens
+//! when a value actually contains escapes.
+
+use std::rc::Rc;
+
+use crate::ast::Span;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Punct {
@@ -129,24 +137,24 @@ impl Punct {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TokenKind {
     Eof,
-    Ident(String),
-    /// Private class element name such as `#resolve`. The value is the internal
-    /// property key (`\0#resolve`) used by the object model.
-    PrivateIdent(String),
+    /// Raw identifier text including any unicode escapes.
+    Ident(Span),
+    /// Private class element name such as `#resolve`, including the `#`.
+    PrivateIdent(Span),
     Number(f64),
-    String(String),
-    Template(TemplateToken),
-    Regex {
-        source: String,
-        flags: String,
-    },
+    /// Raw string contents between the quotes (without decoding escapes).
+    String(Span),
+    Template(Rc<TemplateToken>),
+    Regex { source: Span, flags: Span },
     Punct(Punct),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TemplateToken {
-    pub quasis: Vec<String>,
-    pub expressions: Vec<String>,
+    /// Raw contents of each template quasi.
+    pub quasis: Vec<Span>,
+    /// Source ranges of the `${...}` expressions.
+    pub expressions: Vec<Span>,
 }
 
 #[derive(Clone, Debug)]
@@ -163,23 +171,41 @@ impl Token {
         self.kind == TokenKind::Punct(punct)
     }
 
-    pub fn is_ident(&self, name: &str) -> bool {
-        matches!(&self.kind, TokenKind::Ident(value) if value == name)
-    }
-
-    pub fn ident(&self) -> Option<&str> {
-        match &self.kind {
-            TokenKind::Ident(value) => Some(value),
-            _ => None,
+    pub fn is_ident(&self, source: &str, name: &str) -> bool {
+        match self.kind {
+            TokenKind::Ident(span) => {
+                let raw = &source[span.start..span.end];
+                if raw.contains('\\') {
+                    crate::lexer::decode_identifier(raw).is_ok_and(|value| value == name)
+                } else {
+                    raw == name
+                }
+            }
+            TokenKind::PrivateIdent(span) => {
+                let raw = &source[span.start..span.end];
+                if raw.contains('\\') {
+                    crate::lexer::decode_private_ident(raw)
+                        .is_ok_and(|value| value == name)
+                } else {
+                    raw == name
+                }
+            }
+            _ => false,
         }
     }
 
-    pub fn description(&self) -> String {
+    pub fn description(&self, source: &str) -> String {
         match &self.kind {
             TokenKind::Eof => "end of input".into(),
-            TokenKind::Ident(value) => format!("`{value}`"),
-            TokenKind::PrivateIdent(value) => {
-                format!("`#{}`", value.trim_start_matches("\0#"))
+            TokenKind::Ident(span) => {
+                let name = crate::lexer::decode_identifier(&source[span.start..span.end])
+                    .unwrap_or_else(|_| source[span.start..span.end].into());
+                format!("`{name}`")
+            }
+            TokenKind::PrivateIdent(span) => {
+                let name = crate::lexer::decode_private_ident(&source[span.start..span.end])
+                    .unwrap_or_else(|_| source[span.start..span.end].into());
+                format!("`#{}`", name.trim_start_matches("\0#"))
             }
             TokenKind::Number(value) => format!("number `{value}`"),
             TokenKind::String(_) => "string literal".into(),

@@ -2,14 +2,15 @@
 
 use super::*;
 
-impl<'a> Parser<'a> {
+impl<'a, 'b> Parser<'a, 'b> {
     /// QuickJS `js_parse_class` (quickjs.c:25571).
-    pub(super) fn parse_class(&mut self, _declaration: bool) -> Result<Rc<ClassDecl>, ParseError> {
+    pub(super) fn parse_class(&mut self, _declaration: bool) -> Result<ClassId, ParseError> {
         let span = self.span();
         self.expect_ident("class")?;
-        let name = if let TokenKind::Ident(name) = &self.current.kind {
-            if !self.current.is_ident("extends") {
-                let name = name.clone();
+        let name = if let TokenKind::Ident(ident_span) = &self.current.kind {
+            if !self.current.is_ident(self.source, "extends") {
+                let ident_span = *ident_span;
+                let name = self.ident_ref(ident_span)?;
                 self.advance()?;
                 Some(name)
             } else {
@@ -19,18 +20,18 @@ impl<'a> Parser<'a> {
             None
         };
         let super_class = if self.eat_ident("extends")? {
-            Some(Box::new(self.parse_left_hand_side()?))
+            Some(self.parse_left_hand_side()?)
         } else {
             None
         };
         self.expect_punct(Punct::LBrace)?;
-        let mut elements = Vec::new();
+        let base = self.scratch.len();
         while !self.current.is_punct(Punct::RBrace) {
             if self.eat_punct(Punct::Semicolon)? {
                 continue;
             }
             let mut is_static = false;
-            if self.current.is_ident("static") {
+            if self.is_ident("static") {
                 let next = self.peek();
                 if next.as_ref().is_some_and(|token| {
                     !token.is_punct(Punct::LParen) && !token.is_punct(Punct::Assign)
@@ -40,7 +41,7 @@ impl<'a> Parser<'a> {
                 }
             }
             let mut is_async = false;
-            if self.current.is_ident("async")
+            if self.is_ident("async")
                 && let Some(next) = self.peek()
                 && (matches!(
                     next.kind,
@@ -52,14 +53,14 @@ impl<'a> Parser<'a> {
                 is_async = true;
             }
             let mut kind = ClassElementKind::Method;
-            if self.current.is_ident("get") {
+            if self.is_ident("get") {
                 if let Some(next) = self.peek()
                     && !next.is_punct(Punct::LParen)
                 {
                     self.advance()?;
                     kind = ClassElementKind::Getter;
                 }
-            } else if self.current.is_ident("set")
+            } else if self.is_ident("set")
                 && let Some(next) = self.peek()
                 && !next.is_punct(Punct::LParen)
             {
@@ -68,20 +69,20 @@ impl<'a> Parser<'a> {
             }
             let generator = self.eat_punct(Punct::Star)?;
             let key = self.parse_property_name()?;
-            if self.current.is_punct(Punct::LParen) {
+            let element = if self.current.is_punct(Punct::LParen) {
                 let function = self.parse_method(
-                    key.clone(),
+                    key,
                     kind == ClassElementKind::Method,
                     generator,
                     is_async,
                 )?;
-                elements.push(ClassElement {
+                ClassElement {
                     key,
                     kind,
                     is_static,
                     function: Some(function),
                     value: None,
-                });
+                }
             } else {
                 let value = if self.eat_punct(Punct::Assign)? {
                     Some(self.parse_assignment()?)
@@ -89,17 +90,21 @@ impl<'a> Parser<'a> {
                     None
                 };
                 self.consume_semicolon()?;
-                elements.push(ClassElement {
+                ClassElement {
                     key,
                     kind: ClassElementKind::Field,
                     is_static,
                     function: None,
                     value,
-                });
-            }
+                }
+            };
+            let index = self.arena.class_elements.len() as u32;
+            self.arena.class_elements.push(element);
+            self.scratch.push(index);
         }
         self.expect_punct(Punct::RBrace)?;
-        Ok(Rc::new(ClassDecl {
+        let elements = self.flush_list(base);
+        Ok(self.arena.push_class(ClassDecl {
             name,
             super_class,
             elements,
@@ -113,16 +118,16 @@ impl<'a> Parser<'a> {
         is_method: bool,
         generator: bool,
         is_async: bool,
-    ) -> Result<Rc<Function>, ParseError> {
+    ) -> Result<FunctionId, ParseError> {
         let span = self.span();
-        let name = property_name_string(&key);
+        let name = self.method_name_ref(key)?;
         let saved = self.yield_allowed;
         self.yield_allowed = generator;
         let params = self.parse_parameters()?;
         let body = FunctionBody::Block(self.parse_block()?);
         self.yield_allowed = saved;
         let _ = is_method;
-        Ok(Rc::new(Function {
+        Ok(self.arena.push_function(Function {
             name: Some(name),
             params,
             body,
@@ -135,13 +140,21 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_property_name(&mut self) -> Result<PropertyName, ParseError> {
         match &self.current.kind {
-            TokenKind::Ident(name) | TokenKind::PrivateIdent(name) => {
-                let name = name.clone();
+            TokenKind::Ident(span) => {
+                let span = *span;
+                let name = self.ident_ref(span)?;
                 self.advance()?;
                 Ok(PropertyName::Ident(name))
             }
-            TokenKind::String(value) => {
-                let value = value.clone();
+            TokenKind::PrivateIdent(span) => {
+                let span = *span;
+                let name = self.private_ident_ref(span)?;
+                self.advance()?;
+                Ok(PropertyName::Ident(name))
+            }
+            TokenKind::String(span) => {
+                let span = *span;
+                let value = self.string_ref(span)?;
                 self.advance()?;
                 Ok(PropertyName::String(value))
             }
@@ -154,11 +167,11 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 let expression = self.parse_expression()?;
                 self.expect_punct(Punct::RBracket)?;
-                Ok(PropertyName::Computed(Box::new(expression)))
+                Ok(PropertyName::Computed(expression))
             }
             _ => Err(self.error(format!(
                 "Expected property name, found {}",
-                self.current.description()
+                self.description()
             ))),
         }
     }

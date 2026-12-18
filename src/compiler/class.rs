@@ -1,39 +1,48 @@
-//! Class declaration compilation, mirroring js_parse_class`n//! (quickjs.c:25571).
+//! Class declaration compilation, mirroring `js_parse_class`
+//! (quickjs.c:25571).
 
 use super::*;
 
-impl Compiler {
-    pub(super) fn compile_class(&mut self, class: &ClassDecl) -> Result<(), ParseError> {
+impl Compiler<'_> {
+    pub(super) fn compile_class(&mut self, class_id: ClassId) -> Result<(), ParseError> {
+        let class = self.class(class_id);
         if class.super_class.is_some() {
             // The prototype chain and parent constructor are wired at runtime.
         }
-        let name = class.name.clone().unwrap_or_else(|| "<anonymous>".into());
+        let name = class
+            .name
+            .map(|name| self.text(name))
+            .unwrap_or("<anonymous>")
+            .to_owned();
         let mut constructor = None;
         let mut methods = Vec::new();
         let mut instance_fields = Vec::new();
         let mut static_fields = Vec::new();
-        for element in &class.elements {
-            if matches!(element.kind, ClassElementKind::Field) {
-                let field_name = static_property_name(&element.key)
+        for element_id in self.list(class.elements) {
+            let element = self.class_element(*element_id);
+            if element.kind == ClassElementKind::Field {
+                let field_name = static_property_name(self.ast, element.key)
                     .ok_or_else(|| self.error("Computed class fields are not supported"))?;
                 if element.is_static {
-                    static_fields.push((field_name, element.value.clone()));
+                    static_fields.push((field_name, element.value));
                 } else {
-                    instance_fields.push((field_name, element.value.clone()));
+                    instance_fields.push((field_name, element.value));
                 }
                 continue;
             }
-            let Some(function) = &element.function else {
+            let Some(function) = element.function else {
                 continue;
             };
-            let method_name = match &element.key {
-                PropertyName::Ident(value) | PropertyName::String(value) => value.clone(),
+            let method_name = match element.key {
+                PropertyName::Ident(value) | PropertyName::String(value) => {
+                    self.text(value).to_owned()
+                }
                 PropertyName::Number(value) => value.to_string(),
                 PropertyName::Computed(_) => {
                     return Err(self.error("Computed class method names are not supported"));
                 }
             };
-            let is_constructor = !element.is_static && element.kind_is_constructor(&method_name);
+            let is_constructor = !element.is_static && method_name == "constructor";
             let compiled = self.compile_child_function(
                 function,
                 is_constructor,
@@ -44,11 +53,11 @@ impl Compiler {
                 constructor = Some(compiled);
             } else {
                 methods.push(ClassMethod {
-                    name: Rc::from(method_name),
+                    name: Rc::from(method_name.as_str()),
                     function: compiled,
                     is_static: element.is_static,
-                    is_getter: matches!(element.kind, ClassElementKind::Getter),
-                    is_setter: matches!(element.kind, ClassElementKind::Setter),
+                    is_getter: element.kind == ClassElementKind::Getter,
+                    is_setter: element.kind == ClassElementKind::Setter,
                 });
             }
         }
@@ -93,7 +102,7 @@ impl Compiler {
             static_init,
             has_super: class.super_class.is_some(),
         });
-        if let Some(parent) = &class.super_class {
+        if let Some(parent) = class.super_class {
             self.compile_expr(parent)?;
         } else {
             self.emit(Op::Undefined);
@@ -105,17 +114,22 @@ impl Compiler {
 
     pub(super) fn compile_field_initializer(
         &mut self,
-        fields: &[(String, Option<Expr>)],
+        fields: &[(String, Option<ExprId>)],
     ) -> Result<Option<Rc<FunctionDef>>, ParseError> {
         if fields.is_empty() {
             return Ok(None);
         }
-        let mut child = Compiler::new(false, self.capture_frames(), self.source_name.clone());
+        let mut child = Compiler::new(
+            self.ast,
+            false,
+            self.capture_frames(),
+            self.source_name.clone(),
+        );
         child.strict = self.strict;
         for (name, initializer) in fields {
             child.emit(Op::This);
             child.push_string(name);
-            if let Some(initializer) = initializer {
+            if let Some(initializer) = *initializer {
                 child.compile_expr(initializer)?;
             } else {
                 child.emit(Op::Undefined);
@@ -132,11 +146,5 @@ impl Compiler {
             false,
             true,
         ))))
-    }
-}
-
-impl ClassElement {
-    pub(super) fn kind_is_constructor(&self, name: &str) -> bool {
-        name == "constructor"
     }
 }
