@@ -222,6 +222,11 @@ impl<'js> Value<'js> {
         self.raw
     }
 
+    /// Deserialize this value with serde into a Rust type.
+    pub fn as_serde<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        crate::serde_de::from_js_value(self.raw.clone())
+    }
+
     pub fn ctx(&self) -> Ctx<'js> {
         self.ctx
     }
@@ -270,6 +275,12 @@ impl<'js> Object<'js> {
         })?;
         drop(realm);
         V::from_js(value).ok_or_else(|| Error::message("Unexpected JavaScript value type"))
+    }
+
+    /// Read a property and deserialize it with serde into a Rust type.
+    pub fn get_serde<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<T> {
+        let value: JsValue = self.get(key)?;
+        crate::serde_de::from_js_value(value)
     }
 
     pub fn set<V: IntoJs>(&self, key: &str, value: V) -> Result<()> {

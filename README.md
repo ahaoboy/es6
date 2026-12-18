@@ -94,6 +94,12 @@ cargo run --example pkg   # fs/path/os: print ~/package.json name/version or nul
 cargo run --release --example bench  # JS fib(30) vs native Rust fib(30), 10-run average
 ```
 
+Rust structs can derive `serde::Deserialize` and read JavaScript objects
+directly through `Object::get_serde`, or convert a standalone `JsValue` with
+`es6::from_js_value`. Nested objects, arrays, typed arrays, maps, options,
+tuples and enum variants are supported; `examples/bench.rs` reads its result
+object this way.
+
 When embedding from a regular binary, `es6::run(f)` executes a closure on the
 recommended large native stack and removes the need to manually configure a
 `thread::Builder` in every entry point.

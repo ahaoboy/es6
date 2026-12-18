@@ -60,7 +60,8 @@ export default {
 "#;
 
 /// Typed Rust view of the object returned by the benchmark module.
-#[derive(Debug)]
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BenchResult {
     n: u64,
     rounds: u64,
@@ -69,22 +70,6 @@ struct BenchResult {
     rust_total_ms: f64,
     rust_avg_ms: f64,
     speedup: f64,
-}
-
-impl es6::FromJs for BenchResult {
-    fn from_js(value: JsValue) -> Option<Self> {
-        let object = value.as_object()?;
-        let num = |key: &str| object.get(key).as_number().unwrap_or(0.0);
-        Some(Self {
-            n: num("n") as u64,
-            rounds: num("rounds") as u64,
-            js_total_ms: num("jsTotalMs"),
-            js_avg_ms: num("jsAvgMs"),
-            rust_total_ms: num("rustTotalMs"),
-            rust_avg_ms: num("rustAvgMs"),
-            speedup: num("speedup"),
-        })
-    }
 }
 
 fn fib_rust(n: u64) -> u64 {
@@ -131,13 +116,10 @@ fn bench() -> Result<()> {
         globals.set("FIB_N", FIB_N as f64)?;
         globals.set("ROUNDS", ROUNDS as f64)?;
         let exports = ctx.eval_module("bench", BENCH_SCRIPT)?;
-        // `api::Object::get` converts the JS object directly through FromJs.
-        let result: BenchResult = exports.get("default")?;
+        // serde derives the conversion from the JS object directly.
+        let result: BenchResult = exports.get_serde("default")?;
 
-        println!(
-            "fib({}) benchmark ({} rounds)",
-            result.n, result.rounds
-        );
+        println!("fib({}) benchmark ({} rounds)", result.n, result.rounds);
         println!(
             "  JS  : avg {:>9.3} ms/call (total {:>4} ms / {} calls)",
             result.js_avg_ms, result.js_total_ms as u64, result.rounds

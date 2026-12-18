@@ -29,6 +29,7 @@ unicode-ident = "1"
 ryu = "1"
 regress = "0.12"
 rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 smallvec = "1"
 sysinfo = { version = "0.39", optional = true, default-features = false, features = [
