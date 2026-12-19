@@ -95,7 +95,7 @@ fn run(cli: Cli) -> miette::Result<()> {
 
     let stdin_is_terminal = io::stdin().is_terminal();
     let interactive = interactive || (file.is_none() && eval.is_none() && stdin_is_terminal);
-    let module = module
+    let module_by_extension = module
         || file
             .as_ref()
             .and_then(|path| path.extension())
@@ -121,6 +121,11 @@ fn run(cli: Cli) -> miette::Result<()> {
         }
     };
     script_args.extend(args);
+
+    let module = module_by_extension
+        || input
+            .as_ref()
+            .is_some_and(|(source, _)| source_is_module(source));
 
     if check {
         let Some((source, name)) = input else {
@@ -284,6 +289,18 @@ fn run_repl(context: &Context, quiet: bool) -> miette::Result<()> {
     Ok(())
 }
 
+fn source_is_module(source: &str) -> bool {
+    let Ok(program) = es6::parser::parse(source) else {
+        return false;
+    };
+    program.list(program.body).iter().any(|statement| {
+        matches!(
+            program.stmt_kind(*statement),
+            es6::ast::StmtKind::Import(_) | es6::ast::StmtKind::Export(_)
+        )
+    })
+}
+
 fn source_is_expression(source: &str) -> bool {
     let Ok(program) = es6::parser::parse(source) else {
         return false;
@@ -340,5 +357,20 @@ impl Diagnostic for JsDiagnostic {
             offset,
             "error here",
         ))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_es_module_syntax() {
+        assert!(source_is_module(
+            "import * as fs from 'fs';\nexport function ssh() { return fs; }"
+        ));
+        assert!(source_is_module("export default 1;"));
+        assert!(!source_is_module("console.log('export');"));
+        assert!(!source_is_module("function f() { return 'import'; }"));
     }
 }

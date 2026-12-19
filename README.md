@@ -45,9 +45,10 @@ es6 [OPTIONS] [FILE] [ARGS]...
 ```
 
 With no `FILE` or `--eval`, piped stdin is evaluated as a script and an
-interactive terminal starts the REPL. `.mjs` files are evaluated as modules
-automatically, trailing arguments are exposed as `globalThis.scriptArgs`,
-and the REPL exits with `exit()` or Ctrl+C.
+interactive terminal starts the REPL. `.mjs` files and sources with top-level
+`import`/`export` declarations are evaluated as modules automatically, trailing
+arguments are exposed as `globalThis.scriptArgs`, and the REPL exits with
+`exit()` or Ctrl+C.
 
 ## Library
 
