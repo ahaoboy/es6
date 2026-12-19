@@ -573,16 +573,24 @@ pub enum PromiseState {
     Rejected,
 }
 
+/// Suspended async function continuation stored directly in an await reaction.
+/// Keeping the frame in the promise reaction avoids allocating an async-frame
+/// object and two native handler functions for every `await`.
+#[allow(private_interfaces)]
+pub struct AwaitReaction {
+    pub frame: Box<crate::vm::Frame>,
+    pub completion: ObjRef,
+}
+
 /// Pending reaction recorded by `then`/`await`. QuickJS keeps the same
 /// triple in `JSPromiseReactionData` (quickjs.c, `js_promise_then`).
-#[derive(Clone)]
 pub struct PromiseReaction {
     pub on_fulfilled: Option<JsValue>,
     pub on_rejected: Option<JsValue>,
     pub promise: Option<ObjRef>,
+    pub await_resume: Option<AwaitReaction>,
 }
 
-#[derive(Clone)]
 pub struct PromiseData {
     pub state: PromiseState,
     pub value: JsValue,
@@ -671,6 +679,10 @@ impl crate::gc::Trace for PromiseReaction {
         }
         if let Some(promise) = &this.promise {
             mark(promise, tracer);
+        }
+        if let Some(await_resume) = &this.await_resume {
+            mark(&*await_resume.frame, tracer);
+            mark(&await_resume.completion, tracer);
         }
     });
 }

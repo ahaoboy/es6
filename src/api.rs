@@ -46,6 +46,12 @@ impl<'js> Ctx<'js> {
             // the VM already owns the exclusive realm borrow.
             Some(realm) => f(unsafe { &mut *realm }),
             None => {
+                let active = crate::runtime::active_realm();
+                if !active.is_null() && active == self.context.realm.as_ptr() {
+                    // SAFETY: the executor currently owns this realm while
+                    // polling a local future.
+                    return f(unsafe { &mut *active });
+                }
                 let mut realm = self.context.realm.borrow_mut();
                 f(&mut realm)
             }
@@ -53,7 +59,10 @@ impl<'js> Ctx<'js> {
     }
 
     fn eval_raw(&self, source: &str) -> Result<JsValue> {
-        if self.realm.is_none() {
+        let active = crate::runtime::active_realm();
+        if self.realm.is_none()
+            && (active.is_null() || active != self.context.realm.as_ptr())
+        {
             return self.context.eval(source);
         }
         let program = crate::parser::parse(source).map_err(|error| {
@@ -204,18 +213,76 @@ impl<'js> Ctx<'js> {
         })
     }
 
-    /// Run one pending promise/await job, like
-    /// `rquickjs::AsyncContext::execute_pending_job`.
+    pub(crate) fn execute_pending_job_realm(&self) -> Result<bool> {
+        self.with_realm(|realm| match realm.execute_pending_job() {
+            None => Ok(false),
+            Some(Ok(())) => Ok(true),
+            Some(Err(value)) => {
+                let message = crate::vm::display_error(realm, value.clone());
+                Err(Error::from_value(value, message))
+            }
+        })
+    }
+
+    /// Run one pending promise/await job or poll a runnable Rust future.
     pub fn execute_pending_job(&self) -> Result<bool> {
-        self.context.execute_pending_job()
+        self.execute_pending_job_realm()
     }
 
     pub fn is_job_pending(&self) -> bool {
-        self.context.is_job_pending()
+        self.with_realm(|realm| realm.has_pending_job())
     }
 
     pub fn run_jobs(&self) -> Result<()> {
-        self.context.run_jobs()
+        self.with_realm(|realm| {
+            realm.drain_jobs().map_err(|value| {
+                let message = crate::vm::display_error(realm, value.clone());
+                Error::from_value(value, message)
+            })
+        })
+    }
+
+    pub fn drain_jobs(&self) -> Result<()> {
+        self.run_jobs()
+    }
+
+    /// Create a promise together with its resolve and reject functions.
+    pub fn promise(&self) -> Result<(crate::promise::Promise<'js>, Function<'js>, Function<'js>)> {
+        let (promise, resolve, reject) =
+            self.with_realm(crate::promise::new_promise_capability);
+        let promise = crate::promise::Promise::from_object(Object {
+            raw: crate::object::Object::from_ref(promise),
+            ctx: *self,
+        });
+        let resolve = Function {
+            object: Object {
+                raw: crate::object::Object::from_ref(resolve),
+                ctx: *self,
+            },
+        };
+        let reject = Function {
+            object: Object {
+                raw: crate::object::Object::from_ref(reject),
+                ctx: *self,
+            },
+        };
+        Ok((promise, resolve, reject))
+    }
+
+    /// Spawn a Rust future on the local executor. The future is polled while
+    /// JavaScript jobs run or the host drives the context with `run_jobs`.
+    #[allow(unsafe_code)]
+    pub fn spawn<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + 'js,
+    {
+        let task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'js>> =
+            Box::pin(future);
+        // SAFETY: the task lives in the realm and is driven while the context
+        // is alive; JS handles captured by the future are GC-rooted.
+        let erased: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>> =
+            unsafe { std::mem::transmute(task) };
+        self.with_realm(|realm| realm.spawn_task(erased));
     }
 }
 
@@ -257,6 +324,21 @@ impl<'js> Value<'js> {
 
     pub fn is_function(&self) -> bool {
         self.raw.is_function()
+    }
+
+    pub fn is_promise(&self) -> bool {
+        crate::promise::promise_object(&self.raw).is_some()
+    }
+
+    pub fn as_promise(&self) -> Option<crate::promise::Promise<'js>> {
+        crate::promise::promise_object(&self.raw)?;
+        let object = self.as_object()?;
+        Some(crate::promise::Promise::from_object(object))
+    }
+
+    pub fn into_promise(self) -> Option<crate::promise::Promise<'js>> {
+        let promise = self.as_promise()?;
+        Some(promise)
     }
 
     pub fn as_bool(&self) -> Option<bool> {

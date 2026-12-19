@@ -1,5 +1,5 @@
 use crate::gc::GcRefCell;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::rc::Rc;
@@ -12,6 +12,39 @@ use crate::parser;
 use crate::value::{EnvRef, JsResult, JsValue};
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+thread_local! {
+    /// Realm currently being polled by the local executor. Lets a `Ctx`
+    /// captured inside an async callback reach the realm without re-borrowing
+    /// the `RefCell` that the executor already owns.
+    static ACTIVE_REALM: Cell<*mut Realm> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+pub(crate) fn active_realm() -> *mut Realm {
+    ACTIVE_REALM.with(Cell::get)
+}
+
+pub(crate) struct ActiveRealmGuard {
+    previous: *mut Realm,
+}
+
+impl ActiveRealmGuard {
+    pub(crate) fn enter(realm: &mut Realm) -> Self {
+        let pointer = realm as *mut Realm;
+        let previous = ACTIVE_REALM.with(|active| {
+            let previous = active.get();
+            active.set(pointer);
+            previous
+        });
+        Self { previous }
+    }
+}
+
+impl Drop for ActiveRealmGuard {
+    fn drop(&mut self) {
+        ACTIVE_REALM.with(|active| active.set(self.previous));
+    }
+}
 
 /// Native-stack guard for recursive JS calls, like QuickJS'
 /// `JS_DEFAULT_STACK_SIZE` bound. Hosts that run the engine on a small thread
@@ -162,6 +195,8 @@ pub struct Realm {
     /// `JSContext.job_list` and drains it with `JS_ExecutePendingJob`
     /// (quickjs.c:2525).
     pub(crate) jobs: VecDeque<crate::vm::Job>,
+    /// Futures spawned by Rust async functions and promise adapters.
+    pub(crate) tasks: Vec<crate::executor::Task>,
     /// Recycled activation records, analogous to reusing `JSStackFrame`
     /// storage on QuickJS' value stack.
     #[allow(clippy::vec_box)]
@@ -278,6 +313,7 @@ impl Realm {
             symbol_registry: std::collections::HashMap::new(),
             well_known_symbols: std::collections::HashMap::new(),
             jobs: VecDeque::new(),
+            tasks: Vec::new(),
             frames: Vec::new(),
             #[cfg(feature = "timers")]
             timers: Vec::new(),
@@ -705,15 +741,61 @@ impl Realm {
     }
 
     pub(crate) fn has_pending_job(&self) -> bool {
-        !self.jobs.is_empty()
+        !self.jobs.is_empty() || self.tasks.iter().any(crate::executor::Task::is_ready)
     }
 
-    /// QuickJS `JS_ExecutePendingJob` (quickjs.c:2525): run one queued job.
+    pub(crate) fn spawn_task(
+        &mut self,
+        future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>,
+    ) {
+        self.tasks.push(crate::executor::Task::new(future));
+    }
+
+    /// Poll every runnable Rust future once. Returns whether further polling
+    /// may make progress (a task finished or was woken during its poll).
+    pub(crate) fn poll_tasks(&mut self) -> bool {
+        if self.tasks.is_empty() {
+            return false;
+        }
+        let mut tasks = std::mem::take(&mut self.tasks);
+        let mut progress = false;
+        let mut index = 0;
+        while index < tasks.len() {
+            if tasks[index].is_ready() {
+                let poll = {
+                    let _guard = ActiveRealmGuard::enter(self);
+                    tasks[index].poll()
+                };
+                match poll {
+                    crate::executor::TaskPoll::Ready => {
+                        progress = true;
+                        tasks.swap_remove(index);
+                        continue;
+                    }
+                    crate::executor::TaskPoll::PendingWoken => progress = true,
+                    crate::executor::TaskPoll::Pending => {}
+                }
+            }
+            index += 1;
+        }
+        tasks.append(&mut self.tasks);
+        self.tasks = tasks;
+        progress
+    }
+
+    /// QuickJS `JS_ExecutePendingJob` (quickjs.c:2525): run one queued job or
+    /// poll the next runnable Rust future.
     pub(crate) fn execute_pending_job(&mut self) -> Option<JsResult<()>> {
         crate::gc::safe_point();
-        let job = self.jobs.pop_front()?;
-        let result = crate::vm::run_job(self, job);
-        Some(result)
+        if let Some(job) = self.jobs.pop_front() {
+            let result = crate::vm::run_job(self, job);
+            return Some(result);
+        }
+        if self.tasks.iter().any(crate::executor::Task::is_ready) {
+            self.poll_tasks();
+            return Some(Ok(()));
+        }
+        None
     }
 
     pub(crate) fn drain_jobs(&mut self) -> JsResult<()> {
@@ -905,6 +987,10 @@ impl Runtime {
 
     pub fn run_jobs(&self) -> Result<()> {
         self.context.run_jobs()
+    }
+
+    pub fn drain_jobs(&self) -> Result<()> {
+        self.run_jobs()
     }
 
     /// Drain promise jobs and execute timers until no timers remain.
@@ -1147,6 +1233,10 @@ impl Context {
             let message = crate::vm::display_error(&realm, value.clone());
             Error::from_value(value, message)
         })
+    }
+
+    pub fn drain_jobs(&self) -> Result<()> {
+        self.run_jobs()
     }
 
     /// Run the microtask queue and timers until the timer queue is empty.

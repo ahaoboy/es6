@@ -429,35 +429,43 @@ pub(crate) fn run_job(realm: &mut Realm, job: Job) -> JsResult<()> {
             Ok(())
         }
         Job::Resume {
-            mut frame,
+            frame,
             completion,
             result,
-        } => {
-            frame.completion = Some(completion.clone());
-            match result {
-                Ok(value) => frame.stack.push(value),
-                Err(exception) => {
-                    if !unwind(&mut frame, exception.clone()) {
-                        recycle_frame(realm, frame);
-                        let _ = crate::promise::reject(realm, &completion, exception);
-                        return Ok(());
-                    }
-                }
+        } => resume_frame(realm, frame, completion, result),
+    }
+}
+
+/// Resume a suspended async function frame with the awaited result.
+pub(crate) fn resume_frame(
+    realm: &mut Realm,
+    mut frame: Box<Frame>,
+    completion: ObjRef,
+    result: JsResult<JsValue>,
+) -> JsResult<()> {
+    frame.completion = Some(completion.clone());
+    match result {
+        Ok(value) => frame.stack.push(value),
+        Err(exception) => {
+            if !unwind(&mut frame, exception.clone()) {
+                recycle_frame(realm, frame);
+                let _ = crate::promise::reject(realm, &completion, exception);
+                return Ok(());
             }
-            let result = run_loop(realm, frame);
-            match result {
-                Ok(RunOutcome::Return(value)) => {
-                    crate::promise::resolve(realm, &completion, value)?;
-                }
-                Ok(RunOutcome::Suspended | RunOutcome::Yield { .. }) => {}
-                Err(error) => {
-                    clear_error_offset();
-                    let _ = crate::promise::reject(realm, &completion, error);
-                }
-            }
-            Ok(())
         }
     }
+    let result = run_loop(realm, frame);
+    match result {
+        Ok(RunOutcome::Return(value)) => {
+            crate::promise::resolve(realm, &completion, value)?;
+        }
+        Ok(RunOutcome::Suspended | RunOutcome::Yield { .. }) => {}
+        Err(error) => {
+            clear_error_offset();
+            let _ = crate::promise::reject(realm, &completion, error);
+        }
+    }
+    Ok(())
 }
 
 /// Constant pool access shared by the opcode handlers. QuickJS indexes the

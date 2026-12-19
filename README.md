@@ -124,6 +124,23 @@ cover receiver, optional/rest arguments and stateful closures. JavaScript
 functions retrieved from the VM can be called with Rust values through
 `call((arg1, arg2))`:
 
+Rust futures and JavaScript promises interoperate through `Async`, `Promised`,
+`Promise` and `MaybePromise`. `Async` registers a future-returning Rust
+function as a JavaScript async function returning a Promise; `Promised` wraps
+a Future as a value that JavaScript can `await`; and `Promise::finish` or
+`Promise::into_future` retrieves results from JavaScript async functions:
+
+```rust
+let add_one = es6::Function::new(ctx, es6::Async(|x: i32| async move { x + 1 }))?;
+ctx.globals().set("addOne", add_one)?;
+let promise: es6::Promise = ctx.eval("(async () => await addOne(41))()")?;
+assert_eq!(promise.finish::<i32>()?, 42);
+
+let js_async: es6::Function = ctx.eval("(async x => x * 2)")?;
+let promise: es6::Promise = js_async.call((21,))?;
+assert_eq!(promise.finish::<i32>()?, 42);
+```
+
 ```rust
 let add = Function::new(ctx, |a: i32, b: i32| a + b)?;
 ctx.globals().set("add", add)?;

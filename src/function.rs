@@ -1,6 +1,7 @@
 //! JavaScript function registration and invocation, mirroring rquickjs.
 
 use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 
@@ -388,6 +389,80 @@ macro_rules! impl_into_js_func {
             }
         }
 
+        impl<'js, R, Fun, Fut $(,$name)*> IntoJsFunc<'js, ($($name,)*)> for Async<Fun>
+        where
+            Fun: Fn($($name),*) -> Fut + 'js,
+            ($($name,)*): FromParams<'js> + 'js,
+            Fut: Future<Output = R> + 'js,
+            R: IntoJs<'js> + 'js,
+        {
+            fn param_requirements() -> ParamRequirement {
+                <($($name,)*)>::param_requirements()
+            }
+
+            #[allow(non_snake_case)]
+            fn call(&self, params: Params<'_, 'js>) -> Result<Value<'js>> {
+                let ctx = *params.ctx();
+                let mut accessor = params.access();
+                let ($($name,)*) = <($($name,)*)>::from_params(&mut accessor)?;
+                let future = (self.0)($($name),*);
+                crate::promise::Promised(future).into_js(&ctx)
+            }
+        }
+
+        impl<'js, R, Fun, Fut $(,$name)*> IntoJsFunc<'js, ($($name,)*)> for Async<MutFn<Fun>>
+        where
+            Fun: FnMut($($name),*) -> Fut + 'js,
+            ($($name,)*): FromParams<'js> + 'js,
+            Fut: Future<Output = R> + 'js,
+            R: IntoJs<'js> + 'js,
+        {
+            fn param_requirements() -> ParamRequirement {
+                <($($name,)*)>::param_requirements()
+            }
+
+            #[allow(non_snake_case)]
+            fn call(&self, params: Params<'_, 'js>) -> Result<Value<'js>> {
+                let ctx = *params.ctx();
+                let mut accessor = params.access();
+                let ($($name,)*) = <($($name,)*)>::from_params(&mut accessor)?;
+                let mut function = self
+                    .0
+                    .0
+                    .try_borrow_mut()
+                    .map_err(|_| Error::message("function is already borrowed"))?;
+                let future = (function)($($name),*);
+                drop(function);
+                crate::promise::Promised(future).into_js(&ctx)
+            }
+        }
+
+        impl<'js, R, Fun, Fut $(,$name)*> IntoJsFunc<'js, ($($name,)*)> for Async<OnceFn<Fun>>
+        where
+            Fun: FnOnce($($name),*) -> Fut + 'js,
+            ($($name,)*): FromParams<'js> + 'js,
+            Fut: Future<Output = R> + 'js,
+            R: IntoJs<'js> + 'js,
+        {
+            fn param_requirements() -> ParamRequirement {
+                <($($name,)*)>::param_requirements()
+            }
+
+            #[allow(non_snake_case)]
+            fn call(&self, params: Params<'_, 'js>) -> Result<Value<'js>> {
+                let ctx = *params.ctx();
+                let mut accessor = params.access();
+                let ($($name,)*) = <($($name,)*)>::from_params(&mut accessor)?;
+                let function = self
+                    .0
+                    .0
+                    .take()
+                    .ok_or_else(|| Error::message("function has already been called"))?;
+                let future = (function)($($name),*);
+                crate::promise::Promised(future).into_js(&ctx)
+            }
+        }
+
         impl<'js, R, Fun $(,$name)*> IntoJsFunc<'js, ($($name,)*)> for MutFn<Fun>
         where
             Fun: FnMut($($name),*) -> R + 'static,
@@ -448,6 +523,26 @@ impl_into_js_func!(A, B, C, D, E);
 impl_into_js_func!(A, B, C, D, E, F);
 impl_into_js_func!(A, B, C, D, E, F, G);
 impl_into_js_func!(A, B, C, D, E, F, G, H);
+
+/// Wrapper registering a Rust closure that returns a future as a JavaScript
+/// async function. The returned JavaScript function produces a Promise.
+pub struct Async<T>(pub T);
+
+impl<T> Async<T> {
+    pub fn new(function: T) -> Self {
+        Self(function)
+    }
+
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> From<T> for Async<T> {
+    fn from(value: T) -> Self {
+        Self(value)
+    }
+}
 
 /// Wrapper that implements [`IntoJs`] for a Rust callback.
 pub struct Func<T, P>(T, PhantomData<P>);

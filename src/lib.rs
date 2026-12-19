@@ -45,6 +45,7 @@ pub mod bytecode;
 mod coerce;
 pub mod compiler;
 pub mod convert;
+mod executor;
 pub mod function;
 pub mod gc;
 pub mod lexer;
@@ -52,7 +53,7 @@ mod module;
 mod modules;
 pub mod object;
 pub mod parser;
-mod promise;
+pub mod promise;
 pub mod runtime;
 mod string;
 pub mod value;
@@ -63,11 +64,14 @@ pub use api::{Array, Ctx, Function, Object, Value};
 pub use convert::from_js_value;
 pub use convert::{Coerced, FromAtom, FromIteratorJs, FromJs, IntoAtom, IntoJs, IteratorJs, List};
 pub use function::{
-    Exhaustive, Flat, Func, FuncArg, IntoArg, IntoArgs, IntoJsFunc, MutFn, Null, OnceFn, Opt,
+    Async, Exhaustive, Flat, Func, FuncArg, IntoArg, IntoArgs, IntoJsFunc, MutFn, Null, OnceFn, Opt,
     ParamRequirement, Params, ParamsAccessor, Rest, This,
 };
 pub use module::{Module, ModuleRegistry};
 pub use object::Property;
+pub use promise::{
+    MaybePromise, MaybePromiseFuture, Promise, PromiseFuture, PromiseState, Promised,
+};
 pub use runtime::{Context, DEFAULT_STACK_SIZE, Error, Result, Runtime, run};
 pub use string::JsString;
 pub use value::JsValue;

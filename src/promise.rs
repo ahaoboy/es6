@@ -6,11 +6,23 @@
 //! captured state in GC-visible data cells, the equivalent of QuickJS C
 //! functions with data (`js_c_function_data`, quickjs.c:6595) whose payloads
 //! `mark_children` walks (quickjs.c:7255).
+#![allow(unsafe_code)]
 
+use std::cell::RefCell;
+use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context as TaskContext, Poll, Waker};
+
+use crate::api::{Ctx, Object as ApiObject, Value};
+use crate::convert::{FromJs, IntoJs};
 use crate::gc::{Gc, GcRefCell};
-
-use crate::object::{NativeData, ObjRef, ObjectKind, PromiseReaction, PromiseState, PropKey};
-use crate::runtime::Realm;
+use crate::object::{
+    AwaitReaction, NativeData, ObjRef, ObjectKind, PromiseReaction, PromiseState as RawPromiseState,
+    PropKey,
+};
+use crate::runtime::{Context, Error, Realm, Result};
 use crate::value::{JsResult, JsValue};
 use crate::vm::Job;
 
@@ -23,7 +35,7 @@ pub fn promise_object(value: &JsValue) -> Option<ObjRef> {
     is_promise_object(&object.to_ref()).then(|| object.to_ref())
 }
 
-pub fn state(object: &ObjRef) -> Option<(PromiseState, JsValue)> {
+pub fn state(object: &ObjRef) -> Option<(RawPromiseState, JsValue)> {
     match &object.borrow().kind {
         ObjectKind::Promise(promise) => Some((promise.state, promise.value.clone())),
         _ => None,
@@ -31,17 +43,17 @@ pub fn state(object: &ObjRef) -> Option<(PromiseState, JsValue)> {
 }
 
 pub fn fulfill(realm: &mut Realm, promise: &ObjRef, value: JsValue) -> JsResult<()> {
-    settle(realm, promise, PromiseState::Fulfilled, value)
+    settle(realm, promise, RawPromiseState::Fulfilled, value)
 }
 
 pub fn reject(realm: &mut Realm, promise: &ObjRef, value: JsValue) -> JsResult<()> {
-    settle(realm, promise, PromiseState::Rejected, value)
+    settle(realm, promise, RawPromiseState::Rejected, value)
 }
 
 fn settle(
     realm: &mut Realm,
     promise: &ObjRef,
-    state: PromiseState,
+    state: RawPromiseState,
     value: JsValue,
 ) -> JsResult<()> {
     let reactions = {
@@ -49,7 +61,7 @@ fn settle(
         let ObjectKind::Promise(data) = &mut object.kind else {
             return Err(realm.type_error("Invalid promise"));
         };
-        if data.state != PromiseState::Pending {
+        if data.state != RawPromiseState::Pending {
             return Ok(());
         }
         data.state = state;
@@ -64,6 +76,51 @@ fn settle(
         });
     }
     Ok(())
+}
+
+/// Create a pending promise together with its resolve/reject functions.
+pub(crate) fn new_promise_capability(realm: &mut Realm) -> (ObjRef, ObjRef, ObjRef) {
+    let promise = realm.promise();
+    let data: NativeData = Gc::new(GcRefCell::new(vec![JsValue::Object(promise.clone())]));
+    let resolve = realm.native_function_data("", 1, data.clone(), capability_resolve);
+    let reject = realm.native_function_data("", 1, data, capability_reject);
+    let resolve = match resolve {
+        JsValue::Object(object) => object,
+        _ => unreachable!("native resolver is an object"),
+    };
+    let reject = match reject {
+        JsValue::Object(object) => object,
+        _ => unreachable!("native rejecter is an object"),
+    };
+    (promise, resolve, reject)
+}
+
+fn capability_resolve(
+    realm: &mut Realm,
+    _this: &JsValue,
+    arguments: &[JsValue],
+    data: &[JsValue],
+) -> JsResult<JsValue> {
+    if let Some(JsValue::Object(promise)) = data.first()
+        && matches!(state(promise), Some((RawPromiseState::Pending, _)))
+    {
+        resolve(realm, promise, crate::builtins::arg(arguments, 0))?;
+    }
+    Ok(JsValue::Undefined)
+}
+
+fn capability_reject(
+    realm: &mut Realm,
+    _this: &JsValue,
+    arguments: &[JsValue],
+    data: &[JsValue],
+) -> JsResult<JsValue> {
+    if let Some(JsValue::Object(promise)) = data.first()
+        && matches!(state(promise), Some((RawPromiseState::Pending, _)))
+    {
+        reject(realm, promise, crate::builtins::arg(arguments, 0))?;
+    }
+    Ok(JsValue::Undefined)
 }
 
 /// `PromiseResolve`: unwrap our own promises, adopt foreign thenables.
@@ -140,18 +197,30 @@ pub fn attach(
     on_rejected: Option<JsValue>,
     result: Option<ObjRef>,
 ) -> JsResult<()> {
-    let reaction = PromiseReaction {
-        on_fulfilled,
-        on_rejected,
-        promise: result,
-    };
+    attach_reaction(
+        realm,
+        promise,
+        PromiseReaction {
+            on_fulfilled,
+            on_rejected,
+            promise: result,
+            await_resume: None,
+        },
+    )
+}
+
+fn attach_reaction(
+    realm: &mut Realm,
+    promise: &ObjRef,
+    reaction: PromiseReaction,
+) -> JsResult<()> {
     let settled = {
         let mut object = promise.borrow_mut();
         let ObjectKind::Promise(data) = &mut object.kind else {
             return Err(realm.type_error("Invalid promise"));
         };
         match data.state {
-            PromiseState::Pending => {
+            RawPromiseState::Pending => {
                 data.reactions.push(reaction);
                 return Ok(());
             }
@@ -169,62 +238,57 @@ pub fn attach(
     Ok(())
 }
 
-/// Attach the await continuation. The suspended VM frame lives inside an
-/// async-frame object, mirroring the QuickJS `JSAsyncFunction` GC object
-/// that owns the suspended stack (`JSStackFrame.cur_gc_obj`,
-/// quickjs.c:442), so the whole frame stays visible to the GC.
-pub fn await_value(
+/// Attach an await continuation directly to the awaited promise. The
+/// suspended frame lives in the reaction record itself, so no async-frame
+/// object or native resolve/reject functions are allocated per `await`.
+pub(crate) fn await_value(
     realm: &mut Realm,
     value: JsValue,
     frame: Box<crate::vm::Frame>,
     completion: ObjRef,
 ) -> JsResult<()> {
-    let promise = resolve_value(realm, value)?;
-    let frame_object = realm.async_frame(frame);
-    let data: NativeData = Gc::new(GcRefCell::new(vec![
-        JsValue::Object(frame_object),
-        JsValue::Object(completion),
-    ]));
-    let on_fulfilled = realm.native_function_data("", 1, data.clone(), await_resumed::<true>);
-    let on_rejected = realm.native_function_data("", 1, data, await_resumed::<false>);
-    attach(realm, &promise, Some(on_fulfilled), Some(on_rejected), None)
-}
-
-/// `js_async_function_resolve_create`/`js_async_function_reject_create`:
-/// resume the suspended frame through a queued job.
-fn await_resumed<const FULFILLED: bool>(
-    realm: &mut Realm,
-    _this: &JsValue,
-    arguments: &[JsValue],
-    data: &[JsValue],
-) -> JsResult<JsValue> {
-    let result = if FULFILLED {
-        Ok(crate::builtins::arg(arguments, 0))
-    } else {
-        Err(crate::builtins::arg(arguments, 0))
-    };
-    let (frame_object, completion) = match (&data.first(), &data.get(1)) {
-        (Some(JsValue::Object(frame)), Some(JsValue::Object(completion))) => {
-            (frame.clone(), completion.clone())
-        }
-        _ => return Ok(JsValue::Undefined),
-    };
-    let frame = frame_object.borrow_mut().kind.take_async_frame();
-    if let Some(frame) = frame {
-        realm.enqueue_job(Job::Resume {
-            frame,
-            completion,
-            result,
-        });
+    if matches!(value, JsValue::Object(_)) {
+        let promise = resolve_value(realm, value)?;
+        return attach_reaction(
+            realm,
+            &promise,
+            PromiseReaction {
+                on_fulfilled: None,
+                on_rejected: None,
+                promise: None,
+                await_resume: Some(AwaitReaction { frame, completion }),
+            },
+        );
     }
-    Ok(JsValue::Undefined)
+    // Awaiting a primitive yields once to the microtask queue without
+    // creating an intermediate promise.
+    realm.enqueue_job(Job::Resume {
+        frame,
+        completion,
+        result: Ok(value),
+    });
+    Ok(())
 }
 
-pub fn reaction(realm: &mut Realm, reaction: PromiseReaction, state: PromiseState, value: JsValue) {
+pub fn reaction(realm: &mut Realm, reaction: PromiseReaction, state: RawPromiseState, value: JsValue) {
+    if let Some(await_resume) = reaction.await_resume {
+        let result = match state {
+            RawPromiseState::Fulfilled => Ok(value),
+            RawPromiseState::Rejected => Err(value),
+            RawPromiseState::Pending => return,
+        };
+        let _ = crate::vm::resume_frame(
+            realm,
+            await_resume.frame,
+            await_resume.completion,
+            result,
+        );
+        return;
+    }
     let handler = match state {
-        PromiseState::Fulfilled => reaction.on_fulfilled,
-        PromiseState::Rejected => reaction.on_rejected,
-        PromiseState::Pending => None,
+        RawPromiseState::Fulfilled => reaction.on_fulfilled,
+        RawPromiseState::Rejected => reaction.on_rejected,
+        RawPromiseState::Pending => None,
     };
     let Some(result) = reaction.promise else {
         if let Some(handler) = handler {
@@ -233,7 +297,7 @@ pub fn reaction(realm: &mut Realm, reaction: PromiseReaction, state: PromiseStat
         return;
     };
     let Some(handler) = handler else {
-        if matches!(state, PromiseState::Fulfilled) {
+        if matches!(state, RawPromiseState::Fulfilled) {
             let _ = fulfill(realm, &result, value);
         } else {
             let _ = reject(realm, &result, value);
@@ -567,4 +631,569 @@ fn rejected(realm: &mut Realm, error: JsValue) -> JsResult<JsValue> {
     let promise = realm.promise();
     reject(realm, &promise, error)?;
     Ok(JsValue::Object(promise))
+}
+
+/// Public promise state, matching the rquickjs naming.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PromiseState {
+    Pending,
+    Resolved,
+    Rejected,
+}
+
+fn map_state(state: RawPromiseState) -> PromiseState {
+    match state {
+        RawPromiseState::Pending => PromiseState::Pending,
+        RawPromiseState::Fulfilled => PromiseState::Resolved,
+        RawPromiseState::Rejected => PromiseState::Rejected,
+    }
+}
+
+fn mark_handled(promise: &ObjRef) {
+    if let ObjectKind::Promise(data) = &mut promise.borrow_mut().kind {
+        data.handled = true;
+    }
+}
+
+fn error_to_js(error: Error) -> JsValue {
+    let value = error.value().clone();
+    if value.is_undefined() {
+        JsValue::string(error.to_string())
+    } else {
+        value
+    }
+}
+
+/// A JavaScript promise tied to a context.
+#[derive(Clone)]
+pub struct Promise<'js> {
+    pub(crate) object: ApiObject<'js>,
+}
+
+impl<'js> std::ops::Deref for Promise<'js> {
+    type Target = ApiObject<'js>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.object
+    }
+}
+
+impl<'js> Promise<'js> {
+    pub(crate) fn from_object(object: ApiObject<'js>) -> Self {
+        Self { object }
+    }
+
+    pub fn from_value(value: &Value<'js>) -> Option<Self> {
+        value.as_promise()
+    }
+
+    pub fn as_object(&self) -> &ApiObject<'js> {
+        &self.object
+    }
+
+    pub fn into_object(self) -> ApiObject<'js> {
+        self.object
+    }
+
+    pub fn as_value(&self) -> Value<'js> {
+        Value {
+            raw: JsValue::Object(self.object.raw.to_ref()),
+            ctx: self.object.ctx,
+        }
+    }
+
+    pub fn into_value(self) -> Value<'js> {
+        Value {
+            raw: JsValue::Object(self.object.raw.into_ref()),
+            ctx: self.object.ctx,
+        }
+    }
+
+    pub fn ctx(&self) -> Ctx<'js> {
+        self.object.ctx
+    }
+
+    /// Create a pending promise together with its resolve and reject
+    /// functions, like `rquickjs::Promise::new`.
+    pub fn new(ctx: &Ctx<'js>) -> Result<(Self, crate::api::Function<'js>, crate::api::Function<'js>)> {
+        ctx.promise()
+    }
+
+    pub fn state(&self) -> PromiseState {
+        let raw = self.object.raw.to_ref();
+        match state(&raw) {
+            Some((state, _)) => map_state(state),
+            None => PromiseState::Pending,
+        }
+    }
+
+    /// Return the settled value if available. Rejected promises mark
+    /// themselves handled and surface a JS error carrying the rejection value.
+    pub fn result<T: FromJs<'js>>(&self) -> Option<Result<T>> {
+        let raw = self.object.raw.to_ref();
+        let (state, value) = state(&raw)?;
+        match state {
+            RawPromiseState::Pending => None,
+            RawPromiseState::Fulfilled => Some(T::from_js(
+                &self.object.ctx,
+                Value {
+                    raw: value,
+                    ctx: self.object.ctx,
+                },
+            )),
+            RawPromiseState::Rejected => {
+                mark_handled(&raw);
+                let ctx = self.object.ctx;
+                let error = ctx.with_realm(|realm| {
+                    let message = crate::vm::display_error(realm, value.clone());
+                    Error::from_value(value.clone(), message)
+                });
+                Some(Err(error))
+            }
+        }
+    }
+
+    /// Drive the JS job queue and the local Rust executor until this promise
+    /// settles, returning its converted value.
+    pub fn finish<T: FromJs<'js>>(&self) -> Result<T> {
+        loop {
+            if let Some(result) = self.result::<T>() {
+                return result;
+            }
+            if !self.object.ctx.execute_pending_job_realm()? {
+                return Err(Error::message("Promise is still pending"));
+            }
+        }
+    }
+
+    pub fn then(&self) -> Result<crate::api::Function<'js>> {
+        self.object.get("then")
+    }
+
+    pub fn catch(&self) -> Result<crate::api::Function<'js>> {
+        self.object.get("catch")
+    }
+
+    pub fn finally(&self) -> Result<crate::api::Function<'js>> {
+        self.object.get("finally")
+    }
+
+    /// Wrap a Rust future into a JavaScript promise. The future is polled by
+    /// the local executor while JavaScript jobs run.
+    pub fn wrap_future<F, R>(ctx: &Ctx<'js>, future: F) -> Result<Self>
+    where
+        F: Future<Output = R> + 'js,
+        R: IntoJs<'js> + 'js,
+    {
+        let weak = Rc::downgrade(&ctx.context.realm);
+        let promise_raw = ctx.with_realm(|realm| realm.promise());
+        let task_promise = promise_raw.clone();
+        let task = async move {
+            let output = future.await;
+            let Some(realm_handle) = weak.upgrade() else {
+                return;
+            };
+            let local_context = Context {
+                realm: realm_handle,
+            };
+            let local_ctx = Ctx::new(&local_context);
+            // SAFETY: `local_context` owns the realm handle for the duration
+            // of this poll. The conversion only borrows it synchronously;
+            // extending the phantom lifetime allows reusing `R: IntoJs<'js>`.
+            let js_ctx: Ctx<'js> = unsafe { std::mem::transmute(local_ctx) };
+            let settled = match output.into_js(&js_ctx) {
+                Ok(value) => Ok(value.into_raw()),
+                Err(error) => Err(error_to_js(error)),
+            };
+            let _ = local_ctx.with_realm(|realm| match settled {
+                Ok(value) => resolve(realm, &task_promise, value),
+                Err(error) => reject(realm, &task_promise, error),
+            });
+        };
+        let task: Pin<Box<dyn Future<Output = ()> + 'js>> = Box::pin(task);
+        // SAFETY: tasks live inside the realm and are driven while the
+        // context is alive. Captured JS handles are ref-counted GC handles and
+        // the future is dropped with the realm if it never completes.
+        let erased: Pin<Box<dyn Future<Output = ()> + 'static>> =
+            unsafe { std::mem::transmute(task) };
+        ctx.with_realm(|realm| realm.spawn_task(erased));
+        Ok(Self {
+            object: ApiObject::from_raw(
+                *ctx,
+                crate::object::Object::from_ref(promise_raw),
+            ),
+        })
+    }
+
+    pub fn into_future<T: FromJs<'js>>(self) -> PromiseFuture<'js, T> {
+        PromiseFuture {
+            promise: self,
+            waker: None,
+            subscribed: false,
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<'js> FromJs<'js> for Promise<'js> {
+    fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        let Some(promise) = value.as_promise() else {
+            return Err(Error::message("expected a promise"));
+        };
+        Ok(promise)
+    }
+}
+
+impl<'js> IntoJs<'js> for Promise<'js> {
+    fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(self.into_value())
+    }
+}
+
+/// Future adapter for a JavaScript promise.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct PromiseFuture<'js, T> {
+    promise: Promise<'js>,
+    waker: Option<Rc<RefCell<Option<Waker>>>>,
+    subscribed: bool,
+    marker: PhantomData<T>,
+}
+
+impl<'js, T> Unpin for PromiseFuture<'js, T> {}
+
+impl<'js, T> Future for PromiseFuture<'js, T>
+where
+    T: FromJs<'js>,
+{
+    type Output = Result<T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Some(result) = this.promise.result::<T>() {
+            return Poll::Ready(result);
+        }
+        if !this.subscribed {
+            let waker = Rc::new(RefCell::new(Some(cx.waker().clone())));
+            let raw = this.promise.object.raw.to_ref();
+            let w1 = waker.clone();
+            let w2 = waker.clone();
+            let attached = this.promise.object.ctx.with_realm(|realm| {
+                let wake1 = realm.native_function("", 1, move |_, _, _| {
+                    if let Some(waker) = w1.borrow().as_ref() {
+                        waker.wake_by_ref();
+                    }
+                    Ok(JsValue::Undefined)
+                });
+                let wake2 = realm.native_function("", 1, move |_, _, _| {
+                    if let Some(waker) = w2.borrow().as_ref() {
+                        waker.wake_by_ref();
+                    }
+                    Ok(JsValue::Undefined)
+                });
+                attach(realm, &raw, Some(wake1), Some(wake2), None)
+            });
+            if let Err(value) = attached {
+                let ctx = this.promise.object.ctx;
+                let message = ctx.with_realm(|realm| crate::vm::display_error(realm, value.clone()));
+                return Poll::Ready(Err(Error::from_value(value, message)));
+            }
+            this.waker = Some(waker);
+            this.subscribed = true;
+        } else if let Some(waker) = &this.waker {
+            *waker.borrow_mut() = Some(cx.waker().clone());
+        }
+        if let Some(result) = this.promise.result::<T>() {
+            return Poll::Ready(result);
+        }
+        Poll::Pending
+    }
+}
+
+/// A value that may or may not be a promise, like `rquickjs::MaybePromise`.
+#[derive(Clone)]
+pub struct MaybePromise<'js>(Value<'js>);
+
+impl<'js> std::ops::Deref for MaybePromise<'js> {
+    type Target = Value<'js>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'js> MaybePromise<'js> {
+    pub fn as_value(&self) -> &Value<'js> {
+        &self.0
+    }
+
+    pub fn into_value(self) -> Value<'js> {
+        self.0
+    }
+
+    pub fn from_value(value: Value<'js>) -> Self {
+        Self(value)
+    }
+
+    pub fn ctx(&self) -> Ctx<'js> {
+        self.0.ctx
+    }
+
+    pub fn state(&self) -> PromiseState {
+        match self.0.as_promise() {
+            Some(promise) => promise.state(),
+            None => PromiseState::Resolved,
+        }
+    }
+
+    pub fn result<T: FromJs<'js>>(&self) -> Option<Result<T>> {
+        match self.0.as_promise() {
+            Some(promise) => promise.result(),
+            None => Some(T::from_js(&self.0.ctx, self.0.clone())),
+        }
+    }
+
+    pub fn finish<T: FromJs<'js>>(&self) -> Result<T> {
+        match self.0.as_promise() {
+            Some(promise) => promise.finish(),
+            None => T::from_js(&self.0.ctx, self.0.clone()),
+        }
+    }
+
+    pub fn into_future<T: FromJs<'js>>(self) -> MaybePromiseFuture<'js, T> {
+        if let Some(promise) = self.0.as_promise() {
+            MaybePromiseFuture(MaybePromiseFutureInner::Future(promise.into_future()))
+        } else {
+            MaybePromiseFuture(MaybePromiseFutureInner::Ready(self.0))
+        }
+    }
+}
+
+impl<'js> FromJs<'js> for MaybePromise<'js> {
+    fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        Ok(Self(value))
+    }
+}
+
+impl<'js> IntoJs<'js> for MaybePromise<'js> {
+    fn into_js(self, _ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(self.0)
+    }
+}
+
+enum MaybePromiseFutureInner<'js, T> {
+    Ready(Value<'js>),
+    Future(PromiseFuture<'js, T>),
+}
+
+/// Future adapter for a value that may be a promise.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct MaybePromiseFuture<'js, T>(MaybePromiseFutureInner<'js, T>);
+
+impl<'js, T> Unpin for MaybePromiseFuture<'js, T> {}
+
+impl<'js, T> Future for MaybePromiseFuture<'js, T>
+where
+    T: FromJs<'js>,
+{
+    type Output = Result<T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        match &mut self.get_mut().0 {
+            MaybePromiseFutureInner::Ready(value) => {
+                Poll::Ready(T::from_js(&value.ctx, value.clone()))
+            }
+            MaybePromiseFutureInner::Future(future) => Pin::new(future).poll(cx),
+        }
+    }
+}
+
+/// Wrapper converting a Rust future into a JavaScript promise.
+pub struct Promised<T>(pub T);
+
+impl<T> Promised<T> {
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> From<T> for Promised<T> {
+    fn from(future: T) -> Self {
+        Self(future)
+    }
+}
+
+impl<'js, F, R> IntoJs<'js> for Promised<F>
+where
+    F: Future<Output = R> + 'js,
+    R: IntoJs<'js> + 'js,
+{
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Promise::wrap_future(ctx, self.0).map(Promise::into_value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::runtime::Runtime;
+    use crate::{Async, Function, MaybePromise, Promise, PromiseState, Promised};
+
+    #[test]
+    fn js_async_await_ordering_and_errors() {
+        let runtime = Runtime::new().expect("runtime");
+        runtime
+            .context()
+            .with(|ctx| -> crate::Result<()> {
+                let promise: Promise = ctx.eval(
+                    r#"
+                    (async () => {
+                        globalThis.log = [];
+                        async function a() {
+                            log.push(1);
+                            await undefined;
+                            log.push(2);
+                        }
+                        const aP = a();
+                        log.push(0);
+                        Promise.resolve().then(() => log.push(3));
+                        await aP;
+                        await Promise.resolve().then(() => log.push(4));
+                        await new Promise(resolve => { log.push(5); resolve(); });
+                        return log.join(',');
+                    })()
+                    "#,
+                )?;
+                let log: String = promise.finish()?;
+                assert_eq!(log, "1,0,2,3,4,5");
+
+                let promise: Promise = ctx.eval(
+                    r#"
+                    (async () => {
+                        async function inner(x) {
+                            if (x === 2) throw new Error('two');
+                            return x * 10;
+                        }
+                        let caught = '';
+                        try {
+                            await inner(1);
+                            await inner(2);
+                        } catch (error) {
+                            caught = error.message;
+                        }
+                        let sum = await 1;
+                        sum += await Promise.resolve(2);
+                        const handled = await Promise.reject('r').catch(e => 'handled:' + e);
+                        return caught + '|' + sum + '|' + handled;
+                    })()
+                    "#,
+                )?;
+                let value: String = promise.finish()?;
+                assert_eq!(value, "two|3|handled:r");
+
+                let rejected: Promise = ctx.eval("(async () => { throw 'boom'; })()")?;
+                assert_eq!(rejected.state(), PromiseState::Rejected);
+                assert!(rejected.finish::<()>().is_err());
+                Ok(())
+            })
+            .expect("with context");
+    }
+
+    #[test]
+    fn promise_capability_and_maybe_promise() {
+        let runtime = Runtime::new().expect("runtime");
+        runtime
+            .context()
+            .with(|ctx| -> crate::Result<()> {
+                let (promise, resolve, _reject) = Promise::new(&ctx)?;
+                assert_eq!(promise.state(), PromiseState::Pending);
+                resolve.call::<_, ()>((7,))?;
+                assert_eq!(promise.state(), PromiseState::Resolved);
+                let value: i32 = promise.finish()?;
+                assert_eq!(value, 7);
+
+                let plain: MaybePromise = ctx.eval("40 + 2")?;
+                assert_eq!(plain.state(), PromiseState::Resolved);
+                assert_eq!(plain.finish::<i32>()?, 42);
+
+                let wrapped: MaybePromise = ctx.eval("Promise.resolve(9)")?;
+                assert_eq!(wrapped.finish::<i32>()?, 9);
+                Ok(())
+            })
+            .expect("with context");
+    }
+
+    #[test]
+    fn async_rust_function_is_awaitable_from_js() {
+        let runtime = Runtime::new().expect("runtime");
+        runtime
+            .context()
+            .with(|ctx| -> crate::Result<()> {
+                let double = Function::new(
+                    ctx,
+                    Async(|value: i32| async move { value * 2 }),
+                )?;
+                ctx.globals().set("rustDouble", double.clone())?;
+                let promise: Promise =
+                    ctx.eval("(async () => await rustDouble(21))()")?;
+                assert_eq!(promise.state(), PromiseState::Resolved);
+                assert_eq!(promise.finish::<i32>()?, 42);
+                let direct: Promise = double.call((21,))?;
+                assert_eq!(direct.finish::<i32>()?, 42);
+
+                let reject = Function::new(
+                    ctx,
+                    Async(|| async {
+                        crate::Result::<i32>::Err(crate::Error::message("boom"))
+                    }),
+                )?;
+                ctx.globals().set("rustReject", reject)?;
+                let promise: Promise = ctx.eval(
+                    "(async () => { try { await rustReject(); return 'no'; } catch (e) { return 'caught:' + e; } })()",
+                )?;
+                assert_eq!(promise.finish::<String>()?, "caught:boom");
+                Ok(())
+            })
+            .expect("with context");
+    }
+
+    #[test]
+    fn rust_futures_and_js_async_functions_interop() {
+        let runtime = Runtime::new().expect("runtime");
+        runtime
+            .context()
+            .with(|ctx| -> crate::Result<()> {
+                let promised = Promised::from(async { 42 });
+                let check: Function = ctx
+                    .eval("(async function(v) { const x = await v; return x + 1; })")?;
+                let promise: Promise = check.call((promised,))?;
+                assert_eq!(promise.finish::<i32>()?, 43);
+
+                let js_async: Function = ctx.eval(
+                    "(async (x) => { const y = await Promise.resolve(x); return y * 3; })",
+                )?;
+                let outer = Promise::wrap_future(&ctx, async move {
+                    let awaited: Promise = js_async.call((14,)).unwrap();
+                    let value: i32 = awaited.into_future::<i32>().await.unwrap();
+                    value + 1
+                })?;
+                assert_eq!(outer.finish::<i32>()?, 43);
+
+                // Task A awaits a promise resolved by another spawned task.
+                let chained = Promise::wrap_future(&ctx, async move {
+                    let (promise, resolve, _reject) = ctx.promise().unwrap();
+                    ctx.spawn(async move {
+                        resolve.call::<_, ()>((123,)).unwrap();
+                    });
+                    promise.into_future::<i32>().await.unwrap()
+                })?;
+                assert_eq!(chained.finish::<i32>()?, 123);
+
+                let rejected = Promise::wrap_future(&ctx, async move {
+                    let rejected: Promise = ctx.eval("Promise.reject('bad')").unwrap();
+                    rejected.into_future::<i32>().await
+                })?;
+                assert!(rejected.finish::<i32>().is_err());
+                Ok(())
+            })
+            .expect("with context");
+    }
 }
