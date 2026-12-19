@@ -44,15 +44,22 @@ impl<'js> Ctx<'js> {
         match self.realm {
             // SAFETY: only created for the duration of a native callback where
             // the VM already owns the exclusive realm borrow.
-            Some(realm) => f(unsafe { &mut *realm }),
+            Some(realm) => {
+                let realm = unsafe { &mut *realm };
+                let _guard = crate::runtime::ActiveRealmGuard::enter(realm);
+                f(realm)
+            }
             None => {
                 let active = crate::runtime::active_realm();
                 if !active.is_null() && active == self.context.realm.as_ptr() {
-                    // SAFETY: the executor currently owns this realm while
-                    // polling a local future.
-                    return f(unsafe { &mut *active });
+                    // SAFETY: the VM/executor currently owns this realm while
+                    // running a callback or polling a local future.
+                    let realm = unsafe { &mut *active };
+                    let _guard = crate::runtime::ActiveRealmGuard::enter(realm);
+                    return f(realm);
                 }
                 let mut realm = self.context.realm.borrow_mut();
+                let _guard = crate::runtime::ActiveRealmGuard::enter(&mut realm);
                 f(&mut realm)
             }
         }
@@ -356,6 +363,10 @@ impl<'js> Value<'js> {
         self.raw.as_string().map(|value| value.to_string())
     }
 
+    pub fn into_string(self) -> Option<String> {
+        self.raw.as_string().map(|value| value.to_string())
+    }
+
     pub fn as_object(&self) -> Option<Object<'js>> {
         self.raw
             .as_object()
@@ -408,6 +419,15 @@ pub struct Object<'js> {
 impl<'js> Object<'js> {
     pub(crate) fn from_raw(ctx: Ctx<'js>, raw: crate::object::Object) -> Self {
         Self { raw, ctx }
+    }
+
+    /// Create a new ordinary object.
+    pub fn new(ctx: Ctx<'js>) -> Result<Self> {
+        Ok(ctx.object())
+    }
+
+    pub fn as_value(&self) -> Value<'js> {
+        self.clone().into_value()
     }
 
     pub fn from_value(value: &Value<'js>) -> Option<Self> {
@@ -465,10 +485,12 @@ impl<'js> Object<'js> {
     }
 
     fn enumerable_atoms(&self) -> Vec<PropKey> {
-        self.raw
-            .to_ref()
-            .borrow()
-            .enumerable_keys()
+        let value = JsValue::Object(self.raw.to_ref());
+        self.ctx
+            .with_realm(|realm| {
+                crate::vm::proxy::enumerable_own_keys_value(realm, &value)
+                    .unwrap_or_default()
+            })
             .into_iter()
             .filter(|key| !matches!(key, PropKey::Symbol(_)))
             .collect()
@@ -523,6 +545,29 @@ impl<'js> Object<'js> {
 
     pub fn into_raw(self) -> crate::object::Object {
         self.raw
+    }
+}
+
+impl std::fmt::Debug for Object<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Object")
+    }
+}
+
+impl PartialEq for Object<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        crate::gc::Gc::ptr_eq(&self.raw.to_ref(), &other.raw.to_ref())
+    }
+}
+
+impl Eq for Object<'_> {}
+
+impl std::hash::Hash for Object<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let pointer = self.raw.to_ref().as_ref()
+            as *const crate::gc::GcRefCell<crate::object::ObjectData>
+            as usize;
+        pointer.hash(state);
     }
 }
 

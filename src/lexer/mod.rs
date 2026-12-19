@@ -80,9 +80,9 @@ impl<'a> Lexer<'a> {
         let kind = match first {
             b'"' | b'\'' => TokenKind::String(self.read_string(ch)?),
             b'`' => TokenKind::Template(std::rc::Rc::new(self.read_template()?)),
-            b'0'..=b'9' => TokenKind::Number(self.read_number()?),
+            b'0'..=b'9' => self.read_number_token()?,
             b'.' if self.peek_byte(1).is_some_and(|b| b.is_ascii_digit()) => {
-                TokenKind::Number(self.read_number()?)
+                self.read_number_token()?
             }
             b'#' if self.peek_n(1).is_some_and(is_ident_start) => {
                 self.bump();
@@ -358,28 +358,45 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    fn read_number(&mut self) -> Result<f64, LexError> {
+    fn read_number_token(&mut self) -> Result<TokenKind, LexError> {
         let start = self.pos;
         if self.peek() == Some('0') {
-            match self.peek_n(1) {
-                Some('x' | 'X') => {
-                    self.bump();
-                    self.bump();
-                    return self.read_radix(16, start);
+            let radix = match self.peek_n(1) {
+                Some('x' | 'X') => Some(16),
+                Some('b' | 'B') => Some(2),
+                Some('o' | 'O') => Some(8),
+                _ => None,
+            };
+            if let Some(radix) = radix {
+                self.bump();
+                self.bump();
+                while let Some(ch) = self.peek() {
+                    if ch.is_digit(radix) || ch == '_' {
+                        self.bump();
+                    } else {
+                        break;
+                    }
                 }
-                Some('b' | 'B') => {
-                    self.bump();
-                    self.bump();
-                    return self.read_radix(2, start);
+                let raw = &self.source[start + 2..self.pos];
+                if raw.is_empty() || raw.starts_with('_') || raw.ends_with('_') {
+                    return Err(self.error("Invalid number literal"));
                 }
-                Some('o' | 'O') => {
+                let digits = raw.replace('_', "");
+                if self.peek() == Some('n') {
                     self.bump();
-                    self.bump();
-                    return self.read_radix(8, start);
+                    return Ok(TokenKind::BigInt(format!(
+                        "{}{}",
+                        &self.source[start..start + 2],
+                        digits
+                    )));
                 }
-                _ => {}
+                let value = u64::from_str_radix(&digits, radix)
+                    .map(|value| value as f64)
+                    .map_err(|_| self.error("Invalid number literal"))?;
+                return Ok(TokenKind::Number(value));
             }
         }
+        let mut has_fraction_or_exponent = false;
         while let Some(ch) = self.peek() {
             if ch.is_ascii_digit() || ch == '_' {
                 self.bump();
@@ -388,6 +405,7 @@ impl<'a> Lexer<'a> {
             }
         }
         if self.peek() == Some('.') {
+            has_fraction_or_exponent = true;
             self.bump();
             while let Some(ch) = self.peek() {
                 if ch.is_ascii_digit() || ch == '_' {
@@ -398,6 +416,7 @@ impl<'a> Lexer<'a> {
             }
         }
         if matches!(self.peek(), Some('e' | 'E')) {
+            has_fraction_or_exponent = true;
             self.bump();
             if matches!(self.peek(), Some('+' | '-')) {
                 self.bump();
@@ -415,39 +434,29 @@ impl<'a> Lexer<'a> {
                 return Err(self.error("Invalid number"));
             }
         }
+        if !has_fraction_or_exponent && self.peek() == Some('n') {
+            self.bump();
+            let raw = &self.source[start..self.pos - 1];
+            let digits = raw.replace('_', "");
+            if digits.is_empty()
+                || raw.starts_with('_')
+                || raw.ends_with('_')
+                || (digits.len() > 1 && digits.starts_with('0'))
+            {
+                return Err(self.error("Invalid BigInt literal"));
+            }
+            return Ok(TokenKind::BigInt(digits));
+        }
         let raw = &self.source[start..self.pos];
-        if raw.contains('_') {
+        let value = if raw.contains('_') {
             raw.replace('_', "")
                 .parse()
-                .map_err(|_| self.error("Invalid number literal"))
+                .map_err(|_| self.error("Invalid number literal"))?
         } else {
             raw.parse()
-                .map_err(|_| self.error("Invalid number literal"))
-        }
-    }
-
-    fn read_radix(&mut self, radix: u32, start: usize) -> Result<f64, LexError> {
-        while let Some(ch) = self.peek() {
-            if ch.is_digit(radix) || ch == '_' {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-        let raw = &self.source[start + 2..self.pos];
-        if raw.is_empty() {
-            return Err(self.error("Invalid number literal"));
-        }
-        let parse = |value: &str| {
-            u64::from_str_radix(value, radix)
-                .map(|value| value as f64)
-                .map_err(|_| self.error("Invalid number literal"))
+                .map_err(|_| self.error("Invalid number literal"))?
         };
-        if raw.contains('_') {
-            parse(&raw.replace('_', ""))
-        } else {
-            parse(raw)
-        }
+        Ok(TokenKind::Number(value))
     }
 
     fn read_hex(&mut self, count: usize) -> Result<u32, LexError> {

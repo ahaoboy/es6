@@ -97,7 +97,72 @@ fn to_json(realm: &mut Realm, value: &JsValue, output: &mut String) -> JsResult<
         }
         // Functions and symbols are skipped in objects, `null` in arrays.
         JsValue::Symbol(_) => Ok(false),
+        JsValue::BigInt(_) => Err(realm.type_error("BigInt value can't be serialized in JSON")),
         JsValue::Object(object) => {
+            if object.borrow().is_proxy() {
+                if object.borrow().is_array() {
+                    let length_value = crate::vm::get_value_property(
+                        realm,
+                        value,
+                        &crate::object::PropKey::from("length"),
+                    )?;
+                    let length =
+                        crate::vm::to_uint32(crate::vm::to_number(realm, length_value)?) as usize;
+                    output.push('[');
+                    for index in 0..length {
+                        if index > 0 {
+                            output.push(',');
+                        }
+                        let item = crate::vm::get_value_property(
+                            realm,
+                            value,
+                            &crate::object::PropKey::from(index.to_string()),
+                        )?;
+                        match item {
+                            JsValue::Undefined | JsValue::Symbol(_) => {
+                                output.push_str("null");
+                            }
+                            JsValue::Object(ref inner)
+                                if inner.borrow().is_function() =>
+                            {
+                                output.push_str("null");
+                            }
+                            item => {
+                                if !to_json(realm, &item, output)? {
+                                    output.push_str("null");
+                                }
+                            }
+                        }
+                    }
+                    output.push(']');
+                    return Ok(true);
+                }
+                let keys =
+                    crate::vm::proxy::enumerable_own_keys_value(realm, value)?;
+                output.push('{');
+                let mut first = true;
+                for key in keys {
+                    let Some(key_text) = key.to_rc_string() else {
+                        continue;
+                    };
+                    let item = crate::vm::get_value_property(realm, value, &key)?;
+                    if item.is_undefined() || item.is_function() || item.is_symbol() {
+                        continue;
+                    }
+                    if !first {
+                        output.push(',');
+                    }
+                    first = false;
+                    output.push_str(
+                        &serde_json::to_string(key_text.as_ref())
+                            .unwrap_or_else(|_| "\"\"".into()),
+                    );
+                    output.push(':');
+                    let _ = to_json(realm, &item, output)?;
+                }
+                output.push('}');
+                return Ok(true);
+            }
             let data = object.borrow();
             match &data.kind {
                 ObjectKind::Function(_) => Ok(false),

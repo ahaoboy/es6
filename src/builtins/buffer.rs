@@ -28,6 +28,7 @@ fn install_array_buffer(realm: &mut Realm) {
     let target = constructor.as_object().unwrap().to_ref();
     define_method(realm, &target, "isView", 1, is_view);
     define_method(realm, &prototype, "slice", 2, array_buffer_slice);
+    define_method(realm, &prototype, "transfer", 0, array_buffer_transfer);
     define_accessor(realm, &prototype, "byteLength", array_buffer_length, None);
 }
 
@@ -45,6 +46,8 @@ fn install_data_view(realm: &mut Realm) {
     define_method(realm, &prototype, "getInt32", 2, get_i32);
     define_method(realm, &prototype, "getFloat32", 2, get_f32);
     define_method(realm, &prototype, "getFloat64", 2, get_f64);
+    define_method(realm, &prototype, "getBigInt64", 2, get_big_i64);
+    define_method(realm, &prototype, "getBigUint64", 2, get_big_u64);
     define_method(realm, &prototype, "setUint8", 2, set_u8);
     define_method(realm, &prototype, "setInt8", 2, set_i8);
     define_method(realm, &prototype, "setUint16", 3, set_u16);
@@ -53,12 +56,14 @@ fn install_data_view(realm: &mut Realm) {
     define_method(realm, &prototype, "setInt32", 3, set_i32);
     define_method(realm, &prototype, "setFloat32", 3, set_f32);
     define_method(realm, &prototype, "setFloat64", 3, set_f64);
+    define_method(realm, &prototype, "setBigInt64", 3, set_big_i64);
+    define_method(realm, &prototype, "setBigUint64", 3, set_big_u64);
 }
 
 type NativeConstructor = fn(&mut Realm, &JsValue, &[JsValue]) -> JsResult<JsValue>;
 
 fn install_typed_arrays(realm: &mut Realm) {
-    let kinds: [(TypedArrayKind, NativeConstructor); 9] = [
+    let kinds: [(TypedArrayKind, NativeConstructor); 11] = [
         (TypedArrayKind::Uint8, uint8_constructor),
         (TypedArrayKind::Uint8Clamped, uint8_clamped_constructor),
         (TypedArrayKind::Int8, int8_constructor),
@@ -68,6 +73,8 @@ fn install_typed_arrays(realm: &mut Realm) {
         (TypedArrayKind::Int32, int32_constructor),
         (TypedArrayKind::Float32, float32_constructor),
         (TypedArrayKind::Float64, float64_constructor),
+        (TypedArrayKind::BigInt64, big_int64_constructor),
+        (TypedArrayKind::BigUint64, big_uint64_constructor),
     ];
     for (kind, constructor) in kinds {
         let prototype = realm.typed_array_protos.get(&kind).cloned().unwrap();
@@ -138,7 +145,12 @@ fn array_buffer_bytes(
     let bytes = {
         let data = reference.borrow();
         match &data.kind {
-            ObjectKind::ArrayBuffer(ArrayBufferData { bytes }) => Some(bytes.clone()),
+            ObjectKind::ArrayBuffer(ArrayBufferData { bytes, detached, .. }) => {
+                if *detached {
+                    return Err(realm.type_error("ArrayBuffer is detached"));
+                }
+                Some(bytes.clone())
+            }
             _ => None,
         }
     };
@@ -166,13 +178,86 @@ fn array_buffer_slice(
     ))
 }
 
+fn array_buffer_transfer(
+    realm: &mut Realm,
+    this: &JsValue,
+    arguments: &[JsValue],
+) -> JsResult<JsValue> {
+    let object = this
+        .as_object()
+        .ok_or_else(|| realm.type_error("Expected an ArrayBuffer"))?;
+    let reference = object.to_ref();
+    let (old_bytes, external, immutable) = {
+        let data = reference.borrow();
+        match &data.kind {
+            ObjectKind::ArrayBuffer(buffer) => {
+                if buffer.detached {
+                    return Err(realm.type_error("ArrayBuffer is detached"));
+                }
+                if buffer.immutable {
+                    return Err(realm.type_error("ArrayBuffer is immutable"));
+                }
+                (
+                    buffer.bytes.borrow().clone(),
+                    buffer.external,
+                    buffer.immutable,
+                )
+            }
+            _ => return Err(realm.type_error("Expected an ArrayBuffer")),
+        }
+    };
+    let new_length = if arg(arguments, 0).is_undefined() {
+        old_bytes.len()
+    } else {
+        let value = arg_number(realm, arguments, 0)?;
+        if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > 4_294_967_295.0
+        {
+            return Err(realm.range_error("Invalid array buffer length"));
+        }
+        value as usize
+    };
+    if external && new_length != old_bytes.len() {
+        return Err(realm.type_error(
+            "Cannot transfer an external ArrayBuffer to a different length",
+        ));
+    }
+    let mut next = vec![0u8; new_length];
+    let copy_len = old_bytes.len().min(new_length);
+    next[..copy_len].copy_from_slice(&old_bytes[..copy_len]);
+    {
+        let mut data = reference.borrow_mut();
+        if let ObjectKind::ArrayBuffer(buffer) = &mut data.kind {
+            buffer.detached = true;
+            buffer.bytes.borrow_mut().clear();
+        }
+    }
+    let _ = immutable;
+    Ok(JsValue::Object(realm.array_buffer_from(next)))
+}
+
 fn array_buffer_length(
     realm: &mut Realm,
     this: &JsValue,
     _arguments: &[JsValue],
 ) -> JsResult<JsValue> {
-    let (_, bytes) = array_buffer_bytes(realm, this)?;
-    Ok(JsValue::number(bytes.borrow().len() as f64))
+    let object = this
+        .as_object()
+        .ok_or_else(|| realm.type_error("Expected an ArrayBuffer"))?;
+    let reference = object.to_ref();
+    let length = {
+        let data = reference.borrow();
+        match &data.kind {
+            ObjectKind::ArrayBuffer(ArrayBufferData { bytes, detached, .. }) => {
+                if *detached {
+                    0
+                } else {
+                    bytes.borrow().len()
+                }
+            }
+            _ => return Err(realm.type_error("Expected an ArrayBuffer")),
+        }
+    };
+    Ok(JsValue::number(length as f64))
 }
 
 fn data_view_of(realm: &Realm, value: &JsValue) -> JsResult<(crate::object::ObjRef, DataViewData)> {
@@ -270,6 +355,9 @@ fn read_bytes(
     let mut buffer = [0u8; 8];
     let bytes = view.bytes.borrow();
     let start = view.byte_offset + index;
+    if start + width > bytes.len() {
+        return Err(realm.range_error("Offset is outside the bounds of the DataView"));
+    }
     buffer[..width].copy_from_slice(&bytes[start..start + width]);
     let little_endian = arg(arguments, 1).is_truthy();
     if !little_endian {
@@ -294,6 +382,14 @@ fn write_bytes(
     if index + width > view.byte_length {
         return Err(realm.range_error("Offset is outside the bounds of the DataView"));
     }
+    if let ObjectKind::ArrayBuffer(buffer) = &view.buffer.borrow().kind {
+        if buffer.detached {
+            return Err(realm.type_error("ArrayBuffer is detached"));
+        }
+        if buffer.immutable {
+            return Err(realm.type_error("ArrayBuffer is immutable"));
+        }
+    }
     let little_endian = arg(arguments, 2).is_truthy();
     let mut output = value;
     if !little_endian {
@@ -301,6 +397,9 @@ fn write_bytes(
     }
     let mut bytes = view.bytes.borrow_mut();
     let start = view.byte_offset + index;
+    if start + width > bytes.len() {
+        return Err(realm.range_error("Offset is outside the bounds of the DataView"));
+    }
     bytes[start..start + width].copy_from_slice(&output[..width]);
     Ok(JsValue::Undefined)
 }
@@ -389,6 +488,30 @@ fn set_f64(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult
     write_bytes(realm, this, arguments, 8, value.to_le_bytes())
 }
 
+fn get_big_i64(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
+    let (bytes, _) = read_bytes(realm, this, arguments, 8)?;
+    Ok(JsValue::BigInt(crate::bigint::BigInt::from_i64(
+        i64::from_le_bytes(bytes),
+    )))
+}
+
+fn get_big_u64(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
+    let (bytes, _) = read_bytes(realm, this, arguments, 8)?;
+    Ok(JsValue::BigInt(crate::bigint::BigInt::from_u64(
+        u64::from_le_bytes(bytes),
+    )))
+}
+
+fn set_big_i64(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
+    let value = crate::vm::to_bigint_conversion(realm, arg(arguments, 1))?;
+    write_bytes(realm, this, arguments, 8, value.to_u64().to_le_bytes())
+}
+
+fn set_big_u64(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
+    let value = crate::vm::to_bigint_conversion(realm, arg(arguments, 1))?;
+    write_bytes(realm, this, arguments, 8, value.to_u64().to_le_bytes())
+}
+
 trait Truthy {
     fn is_truthy(&self) -> bool;
 }
@@ -429,6 +552,9 @@ fn make_typed(realm: &mut Realm, kind: TypedArrayKind, arguments: &[JsValue]) ->
             if offset < 0.0 || offset.fract() != 0.0 || offset as usize > buffer_length {
                 return Err(realm.range_error("Invalid typed array offset"));
             }
+            if !(offset as usize).is_multiple_of(bytes_per_element) {
+                return Err(realm.range_error("Invalid typed array offset"));
+            }
             let offset = offset as usize;
             let length = if arg(arguments, 2).is_undefined() {
                 if !(buffer_length - offset).is_multiple_of(bytes_per_element) {
@@ -455,17 +581,20 @@ fn make_typed(realm: &mut Realm, kind: TypedArrayKind, arguments: &[JsValue]) ->
             return Ok(JsValue::Object(realm.typed_array(data)));
         }
     }
-    let values = if arg(arguments, 0).is_undefined() {
-        Vec::new()
-    } else if let Some(number) = first.as_number() {
+    let explicit_length = if let Some(number) = first.as_number() {
         if number < 0.0 || number.fract() != 0.0 {
             return Err(realm.range_error("Invalid typed array length"));
         }
-        vec![JsValue::Undefined; number as usize]
+        Some(number as usize)
+    } else {
+        None
+    };
+    let values = if explicit_length.is_some() || arg(arguments, 0).is_undefined() {
+        Vec::new()
     } else {
         crate::vm::iterable_items(realm, first)?
     };
-    let length = values.len();
+    let length = explicit_length.unwrap_or(values.len());
     let byte_length = length * bytes_per_element;
     let buffer = realm.array_buffer(byte_length);
     let (_, bytes) = array_buffer_bytes(realm, &JsValue::Object(buffer.clone()))?;
@@ -477,7 +606,7 @@ fn make_typed(realm: &mut Realm, kind: TypedArrayKind, arguments: &[JsValue]) ->
         length,
     };
     for (index, value) in values.into_iter().enumerate() {
-        data.set(realm, index, &value);
+        data.set(realm, index, &value)?;
     }
     Ok(JsValue::Object(realm.typed_array(data)))
 }
@@ -499,6 +628,8 @@ typed_constructor!(uint32_constructor, Uint32);
 typed_constructor!(int32_constructor, Int32);
 typed_constructor!(float32_constructor, Float32);
 typed_constructor!(float64_constructor, Float64);
+typed_constructor!(big_int64_constructor, BigInt64);
+typed_constructor!(big_uint64_constructor, BigUint64);
 
 fn kind_from_constructor(realm: &mut Realm, this: &JsValue) -> JsResult<TypedArrayKind> {
     let prototype = get(realm, this, "prototype")?;
@@ -544,7 +675,7 @@ fn typed_set(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResu
         return Err(realm.range_error("Source is too large"));
     }
     for (index, value) in values.into_iter().enumerate() {
-        target.set(realm, offset + index, &value);
+        target.set(realm, offset + index, &value)?;
     }
     Ok(JsValue::Undefined)
 }

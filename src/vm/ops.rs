@@ -9,7 +9,7 @@ use crate::gc::{Gc, GcRefCell};
 use std::rc::Rc;
 
 use super::frame::{Frame, Handler, Step};
-use super::{ArgumentStack, ValueStack, constant_string, constant_strings};
+use super::{ArgumentStack, NumericOp, ValueStack, constant_string, constant_strings};
 use crate::bytecode::{BinaryKind, CompareOp, Constant, FunctionDef, Op};
 use crate::object::{Object, ObjectData, ObjectKind, PropKey, Property, RegExpData};
 use crate::runtime::Realm;
@@ -415,10 +415,9 @@ pub(crate) fn execute_op(
         } => {
             let object = frame.get_var(object_depth, object_slot);
             let old = frame.get_var(index_depth, index_slot);
-            let number = super::to_numeric(realm, old.clone())?;
-            let new = JsValue::number(number + delta as f64);
+            let (old_value, new) = numeric_step_pair(realm, old, delta as i64)?;
             frame.set_var(index_depth, index_slot, new.clone());
-            let key = if prefix { new } else { old };
+            let key = if prefix { new } else { old_value };
             let value = get_element_value(realm, &object, key)?;
             frame.stack.push(value);
         }
@@ -454,13 +453,10 @@ pub(crate) fn execute_op(
         Op::DeleteProp => {
             let key = pop_property_key(realm, &mut frame.stack)?;
             let object = pop(&mut frame.stack)?;
-            let deleted = match object {
-                JsValue::Object(object) => object.borrow_mut().delete_property(&key),
-                JsValue::Undefined | JsValue::Null => {
-                    return Err(realm.type_error("Cannot convert undefined or null to object"));
-                }
-                _ => true,
-            };
+            if object.is_nullish() {
+                return Err(realm.type_error("Cannot convert undefined or null to object"));
+            }
+            let deleted = super::proxy::delete_property_value(realm, &object, &key)?;
             frame.stack.push(JsValue::Bool(deleted));
         }
         Op::GetPropConst { key, cache } => {
@@ -547,8 +543,10 @@ pub(crate) fn execute_op(
         Op::ObjectSpread => {
             let source = pop(&mut frame.stack)?;
             let target = pop(&mut frame.stack)?;
-            if let (JsValue::Object(target), JsValue::Object(source)) = (&target, &source) {
-                super::iter::copy_own_properties(realm, target, source)?;
+            if let JsValue::Object(target) = &target
+                && source.is_object()
+            {
+                super::iter::copy_own_properties(realm, target, &source)?;
             }
             frame.stack.push(target);
         }
@@ -563,8 +561,8 @@ pub(crate) fn execute_op(
             let excluded = constant_strings(&frame.definition, index);
             let value = pop(&mut frame.stack)?;
             let rest = realm.object();
-            if let JsValue::Object(source) = &value {
-                let keys = source.borrow().enumerable_keys();
+            if value.is_object() {
+                let keys = super::proxy::enumerable_own_keys_value(realm, &value)?;
                 for key in keys {
                     if let Some(name) = key.to_rc_string()
                         && excluded
@@ -573,11 +571,7 @@ pub(crate) fn execute_op(
                     {
                         continue;
                     }
-                    let item = source.borrow().get_property(
-                        realm,
-                        &key,
-                        &JsValue::Object(source.clone()),
-                    )?;
+                    let item = get_value_property(realm, &value, &key)?;
                     rest.borrow_mut().define(key, Property::data(item));
                 }
             }
@@ -715,7 +709,7 @@ pub(crate) fn execute_op(
                     Some(value) => JsValue::Int(value),
                     None => int_step_overflow(value, delta as i32),
                 },
-                value => numeric_step(realm, value, delta as f64)?,
+                value => numeric_step_pair(realm, value, delta as i64)?.1,
             };
             frame.set_var(depth, slot, next);
         }
@@ -1030,7 +1024,7 @@ pub(crate) fn execute_op(
                     Some(value) => JsValue::Int(value),
                     None => int_step_overflow(value, delta as i32),
                 },
-                value => numeric_step(realm, value, delta as f64)?,
+                value => numeric_step_pair(realm, value, delta as i64)?.1,
             };
             frame.set_var(depth, slot, next);
             *pc = target as usize;
@@ -1073,7 +1067,7 @@ pub(crate) fn execute_op(
                     Some(value) => JsValue::Int(value),
                     None => int_step_overflow(value, delta as i32),
                 },
-                value => numeric_step(realm, value, delta as f64)?,
+                value => numeric_step_pair(realm, value, delta as i64)?.1,
             };
             frame.set_var(depth, slot, next.clone());
             let limit = frame.get_var(limit_depth, limit_slot);
@@ -1117,7 +1111,7 @@ pub(crate) fn execute_op(
                     Some(value) => JsValue::Int(value),
                     None => int_step_overflow(current, delta as i32),
                 },
-                current => numeric_step(realm, current, delta as f64)?,
+                current => numeric_step_pair(realm, current, delta as i64)?.1,
             };
             frame.set_var(depth, slot, next.clone());
             let result = match next {
@@ -1169,8 +1163,9 @@ pub(crate) fn execute_op(
             } else if let (JsValue::Float(left), JsValue::Float(right)) = (&left, &right) {
                 frame.stack.push(JsValue::Float(*left - *right));
             } else {
-                let value = super::to_numeric(realm, left)? - super::to_numeric(realm, right)?;
-                frame.stack.push(JsValue::number(value));
+                frame
+                    .stack
+                    .push(super::numeric_binary(realm, left, right, NumericOp::Sub)?);
             }
         }
         Op::Mul => {
@@ -1186,8 +1181,9 @@ pub(crate) fn execute_op(
             } else if let (JsValue::Float(left), JsValue::Float(right)) = (&left, &right) {
                 frame.stack.push(JsValue::Float(*left * *right));
             } else {
-                let value = super::to_numeric(realm, left)? * super::to_numeric(realm, right)?;
-                frame.stack.push(JsValue::number(value));
+                frame
+                    .stack
+                    .push(super::numeric_binary(realm, left, right, NumericOp::Mul)?);
             }
         }
         Op::Div => {
@@ -1196,15 +1192,16 @@ pub(crate) fn execute_op(
             if let (JsValue::Float(left), JsValue::Float(right)) = (&left, &right) {
                 frame.stack.push(JsValue::Float(*left / *right));
             } else {
-                let value = super::to_numeric(realm, left)? / super::to_numeric(realm, right)?;
-                frame.stack.push(JsValue::number(value));
+                frame
+                    .stack
+                    .push(super::numeric_binary(realm, left, right, NumericOp::Div)?);
             }
         }
-        Op::Mod => binary_number(realm, frame, |a, b| a % b)?,
-        Op::Exp => binary_number(realm, frame, crate::coerce::js_pow)?,
-        Op::BitAnd => binary_int(realm, frame, |a, b| a & b)?,
-        Op::BitOr => binary_int(realm, frame, |a, b| a | b)?,
-        Op::BitXor => binary_int(realm, frame, |a, b| a ^ b)?,
+        Op::Mod => binary_number(realm, frame, |a, b| a % b, NumericOp::Mod)?,
+        Op::Exp => binary_number(realm, frame, crate::coerce::js_pow, NumericOp::Exp)?,
+        Op::BitAnd => binary_int(realm, frame, |a, b| a & b, NumericOp::BitAnd)?,
+        Op::BitOr => binary_int(realm, frame, |a, b| a | b, NumericOp::BitOr)?,
+        Op::BitXor => binary_int(realm, frame, |a, b| a ^ b, NumericOp::BitXor)?,
         Op::ToInt32 => {
             let value = pop(&mut frame.stack)?;
             let result = match value {
@@ -1213,15 +1210,14 @@ pub(crate) fn execute_op(
             };
             frame.stack.push(JsValue::Int(result));
         }
-        Op::Shl => binary_int(realm, frame, |a, b| a.wrapping_shl((b & 31) as u32))?,
-        Op::Shr => binary_int(realm, frame, |a, b| a.wrapping_shr((b & 31) as u32))?,
-        Op::UShr => {
-            let right = pop(&mut frame.stack)?;
-            let left = pop(&mut frame.stack)?;
-            let value = super::to_uint32(super::to_numeric(realm, left)?)
-                >> (super::to_uint32(super::to_numeric(realm, right)?) & 31);
-            frame.stack.push(JsValue::number(value as f64));
-        }
+        Op::Shl => binary_int(realm, frame, |a, b| a.wrapping_shl((b & 31) as u32), NumericOp::Shl)?,
+        Op::Shr => binary_int(realm, frame, |a, b| a.wrapping_shr((b & 31) as u32), NumericOp::Shr)?,
+        Op::UShr => binary_number(
+            realm,
+            frame,
+            |a, b| (super::to_uint32(a) >> (super::to_uint32(b) & 31)) as f64,
+            NumericOp::UShr,
+        )?,
         Op::Eq => {
             let right = pop(&mut frame.stack)?;
             let left = pop(&mut frame.stack)?;
@@ -1259,7 +1255,7 @@ pub(crate) fn execute_op(
             let key = pop_property_key(realm, &mut frame.stack)?;
             // `in` on a primitive boxes it, like ToObject in ES2022 13.10.2.
             let result = match &object {
-                JsValue::Object(object) => object.borrow().has_property(&key),
+                JsValue::Object(_) => super::proxy::has_property_value(realm, &object, &key)?,
                 JsValue::String(text) => match &key {
                     PropKey::Str(name) if name.as_ref() == "length" => true,
                     PropKey::Str(name) => crate::object::key_to_index(name)
@@ -1286,9 +1282,15 @@ pub(crate) fn execute_op(
         }
         Op::Neg => {
             let value = pop(&mut frame.stack)?;
-            frame
-                .stack
-                .push(JsValue::number(-super::to_numeric(realm, value)?));
+            if let JsValue::Int(number) = value {
+                frame.stack.push(JsValue::number(-(number as f64)));
+            } else {
+                let numeric = super::to_numeric_value(realm, value)?;
+                frame.stack.push(match numeric {
+                    JsValue::BigInt(value) => JsValue::BigInt(value.neg()),
+                    value => JsValue::number(-value.as_number().unwrap_or(f64::NAN)),
+                });
+            }
         }
         Op::Pos => {
             let value = pop(&mut frame.stack)?;
@@ -1298,11 +1300,17 @@ pub(crate) fn execute_op(
         }
         Op::BitNot => {
             let value = pop(&mut frame.stack)?;
-            frame
-                .stack
-                .push(JsValue::Int(!super::to_int32(super::to_numeric(
-                    realm, value,
-                )?)));
+            if let JsValue::Int(value) = value {
+                frame.stack.push(JsValue::Int(!value));
+            } else {
+                let numeric = super::to_numeric_value(realm, value)?;
+                frame.stack.push(match numeric {
+                    JsValue::BigInt(value) => JsValue::BigInt(value.bitnot()),
+                    value => JsValue::Int(!super::to_int32(
+                        value.as_number().unwrap_or(f64::NAN),
+                    )),
+                });
+            }
         }
         Op::TypeOf => {
             let value = pop(&mut frame.stack)?;
@@ -1341,12 +1349,9 @@ pub(crate) fn execute_op(
                     .stack
                     .push(if prefix { new } else { JsValue::Int(value) });
             } else {
-                let number = numeric_value(realm, old)?;
-                let new = JsValue::number(number + 1.0);
+                let (old_value, new) = numeric_step_pair(realm, old, 1)?;
                 frame.set_var(depth, slot, new.clone());
-                frame
-                    .stack
-                    .push(if prefix { new } else { JsValue::number(number) });
+                frame.stack.push(if prefix { new } else { old_value });
             }
         }
         Op::DecVar {
@@ -1365,12 +1370,9 @@ pub(crate) fn execute_op(
                     .stack
                     .push(if prefix { new } else { JsValue::Int(value) });
             } else {
-                let number = numeric_value(realm, old)?;
-                let new = JsValue::number(number - 1.0);
+                let (old_value, new) = numeric_step_pair(realm, old, -1)?;
                 frame.set_var(depth, slot, new.clone());
-                frame
-                    .stack
-                    .push(if prefix { new } else { JsValue::number(number) });
+                frame.stack.push(if prefix { new } else { old_value });
             }
         }
         Op::IncGlobal(index, prefix) => {
@@ -1379,12 +1381,9 @@ pub(crate) fn execute_op(
                 .ok()
                 .flatten()
                 .unwrap_or(JsValue::Undefined);
-            let number = numeric_value(realm, old)?;
-            let new = JsValue::number(number + 1.0);
+            let (old_value, new) = numeric_step_pair(realm, old, 1)?;
             Object::from_ref(realm.global.clone()).set_key(PropKey::Str(name), new.clone());
-            frame
-                .stack
-                .push(if prefix { new } else { JsValue::number(number) });
+            frame.stack.push(if prefix { new } else { old_value });
         }
         Op::DecGlobal(index, prefix) => {
             let name = constant_string(&frame.definition, index);
@@ -1392,23 +1391,17 @@ pub(crate) fn execute_op(
                 .ok()
                 .flatten()
                 .unwrap_or(JsValue::Undefined);
-            let number = numeric_value(realm, old)?;
-            let new = JsValue::number(number - 1.0);
+            let (old_value, new) = numeric_step_pair(realm, old, -1)?;
             Object::from_ref(realm.global.clone()).set_key(PropKey::Str(name), new.clone());
-            frame
-                .stack
-                .push(if prefix { new } else { JsValue::number(number) });
+            frame.stack.push(if prefix { new } else { old_value });
         }
         Op::UpdateProp { delta, prefix } => {
             let key = pop_property_key(realm, &mut frame.stack)?;
             let object = pop(&mut frame.stack)?;
             let old = get_value_property(realm, &object, &key)?;
-            let number = numeric_value(realm, old)?;
-            let new = JsValue::number(number + delta);
+            let (old_value, new) = numeric_step_pair(realm, old, delta as i64)?;
             set_value_property(realm, &object, &key, new.clone(), true)?;
-            frame
-                .stack
-                .push(if prefix { new } else { JsValue::number(number) });
+            frame.stack.push(if prefix { new } else { old_value });
         }
         Op::PushEnv(size) => {
             let size = size as usize;
@@ -1543,8 +1536,8 @@ pub(crate) fn execute_op(
         Op::ForInInit => {
             let value = pop(&mut frame.stack)?;
             let mut keys = Vec::new();
-            if let JsValue::Object(object) = &value {
-                let enumerable = object.borrow().enumerable_keys();
+            if value.is_object() {
+                let enumerable = super::proxy::enumerable_own_keys_value(realm, &value)?;
                 for key in enumerable {
                     if let Some(text) = key.to_rc_string() {
                         keys.push(JsValue::String(text));
@@ -1846,9 +1839,7 @@ fn binary_values(
             if let (JsValue::Float(left), JsValue::Float(right)) = (&left, &right) {
                 return Ok(JsValue::Float(*left - *right));
             }
-            Ok(JsValue::number(
-                super::to_numeric(realm, left)? - super::to_numeric(realm, right)?,
-            ))
+            super::numeric_binary(realm, left, right, super::NumericOp::Sub)
         }
         BinaryKind::Mul => {
             if let (JsValue::Int(left), JsValue::Int(right)) = (&left, &right) {
@@ -1860,38 +1851,60 @@ fn binary_values(
             if let (JsValue::Float(left), JsValue::Float(right)) = (&left, &right) {
                 return Ok(JsValue::Float(*left * *right));
             }
-            Ok(JsValue::number(
-                super::to_numeric(realm, left)? * super::to_numeric(realm, right)?,
-            ))
+            super::numeric_binary(realm, left, right, super::NumericOp::Mul)
         }
         BinaryKind::Div => {
             if let (JsValue::Float(left), JsValue::Float(right)) = (&left, &right) {
                 return Ok(JsValue::Float(*left / *right));
             }
-            Ok(JsValue::number(
-                super::to_numeric(realm, left)? / super::to_numeric(realm, right)?,
-            ))
+            super::numeric_binary(realm, left, right, super::NumericOp::Div)
         }
-        BinaryKind::Mod => Ok(JsValue::number(
-            super::to_numeric(realm, left)? % super::to_numeric(realm, right)?,
-        )),
-        BinaryKind::Exp => Ok(JsValue::number(crate::coerce::js_pow(
-            super::to_numeric(realm, left)?,
-            super::to_numeric(realm, right)?,
-        ))),
-        BinaryKind::BitAnd => binary_int_values(realm, left, right, |a, b| a & b),
-        BinaryKind::BitOr => binary_int_values(realm, left, right, |a, b| a | b),
-        BinaryKind::BitXor => binary_int_values(realm, left, right, |a, b| a ^ b),
-        BinaryKind::Shl => {
-            binary_int_values(realm, left, right, |a, b| a.wrapping_shl((b & 31) as u32))
+        BinaryKind::Mod => {
+            if let (JsValue::Int(left), JsValue::Int(right)) = (&left, &right) {
+                return Ok(JsValue::number(*left as f64 % *right as f64));
+            }
+            super::numeric_binary(realm, left, right, super::NumericOp::Mod)
         }
-        BinaryKind::Shr => {
-            binary_int_values(realm, left, right, |a, b| a.wrapping_shr((b & 31) as u32))
+        BinaryKind::Exp => {
+            if let (JsValue::Int(left), JsValue::Int(right)) = (&left, &right) {
+                return Ok(JsValue::number(crate::coerce::js_pow(
+                    *left as f64,
+                    *right as f64,
+                )));
+            }
+            super::numeric_binary(realm, left, right, super::NumericOp::Exp)
         }
-        BinaryKind::UShr => Ok(JsValue::number(
-            (super::to_uint32(super::to_numeric(realm, left)?)
-                >> (super::to_uint32(super::to_numeric(realm, right)?) & 31)) as f64,
-        )),
+        BinaryKind::BitAnd => {
+            binary_int_values(realm, left, right, |a, b| a & b, super::NumericOp::BitAnd)
+        }
+        BinaryKind::BitOr => {
+            binary_int_values(realm, left, right, |a, b| a | b, super::NumericOp::BitOr)
+        }
+        BinaryKind::BitXor => {
+            binary_int_values(realm, left, right, |a, b| a ^ b, super::NumericOp::BitXor)
+        }
+        BinaryKind::Shl => binary_int_values(
+            realm,
+            left,
+            right,
+            |a, b| a.wrapping_shl((b & 31) as u32),
+            super::NumericOp::Shl,
+        ),
+        BinaryKind::Shr => binary_int_values(
+            realm,
+            left,
+            right,
+            |a, b| a.wrapping_shr((b & 31) as u32),
+            super::NumericOp::Shr,
+        ),
+        BinaryKind::UShr => {
+            if let (JsValue::Int(left), JsValue::Int(right)) = (&left, &right) {
+                return Ok(JsValue::number(
+                    ((*left as u32) >> ((*right as u32) & 31)) as f64,
+                ));
+            }
+            super::numeric_binary(realm, left, right, super::NumericOp::UShr)
+        }
     }
 }
 
@@ -1901,14 +1914,12 @@ fn binary_int_values(
     left: JsValue,
     right: JsValue,
     operation: impl Fn(i32, i32) -> i32,
+    op: super::NumericOp,
 ) -> JsResult<JsValue> {
     if let (JsValue::Int(left), JsValue::Int(right)) = (&left, &right) {
         return Ok(JsValue::Int(operation(*left, *right)));
     }
-    Ok(JsValue::Int(operation(
-        super::to_int32(super::to_numeric(realm, left)?),
-        super::to_int32(super::to_numeric(realm, right)?),
-    )))
+    super::numeric_binary(realm, left, right, op)
 }
 
 /// Fast i32+i32; overflow falls back to the Number path in `add_values`.
@@ -1934,24 +1945,39 @@ fn int_step_overflow(value: i32, delta: i32) -> JsValue {
 }
 
 #[inline(never)]
-fn numeric_value(realm: &mut Realm, value: JsValue) -> JsResult<f64> {
-    super::to_numeric(realm, value)
-}
-
-#[inline(never)]
 fn int32_value(realm: &mut Realm, value: JsValue) -> JsResult<i32> {
     Ok(super::to_int32(super::to_numeric(realm, value)?))
 }
 
+/// Step a value for `++`/`--` while preserving BigInt operands.
+/// Returns `(old value, new value)` in their post-coercion representation.
 #[inline(never)]
-fn numeric_step(realm: &mut Realm, value: JsValue, delta: f64) -> JsResult<JsValue> {
-    Ok(JsValue::number(super::to_numeric(realm, value)? + delta))
+fn numeric_step_pair(
+    realm: &mut Realm,
+    value: JsValue,
+    delta: i64,
+) -> JsResult<(JsValue, JsValue)> {
+    let numeric = super::to_numeric_value(realm, value)?;
+    match numeric {
+        JsValue::BigInt(value) => {
+            let next = value.add(&crate::bigint::BigInt::from_i64(delta));
+            Ok((JsValue::BigInt(value), JsValue::BigInt(next)))
+        }
+        other => {
+            let number = other.as_number().unwrap_or(f64::NAN);
+            Ok((
+                JsValue::number(number),
+                JsValue::number(number + delta as f64),
+            ))
+        }
+    }
 }
 
 fn binary_number(
     realm: &mut Realm,
     frame: &mut Frame,
     operation: impl Fn(f64, f64) -> f64,
+    op: super::NumericOp,
 ) -> JsResult<()> {
     let right = pop(&mut frame.stack)?;
     let left = pop(&mut frame.stack)?;
@@ -1960,11 +1986,8 @@ fn binary_number(
         frame.stack.push(JsValue::number(value));
         return Ok(());
     }
-    let value = operation(
-        super::to_numeric(realm, left)?,
-        super::to_numeric(realm, right)?,
-    );
-    frame.stack.push(JsValue::number(value));
+    let value = super::numeric_binary(realm, left, right, op)?;
+    frame.stack.push(value);
     Ok(())
 }
 
@@ -1973,6 +1996,7 @@ fn binary_int(
     realm: &mut Realm,
     frame: &mut Frame,
     operation: impl Fn(i32, i32) -> i32,
+    op: super::NumericOp,
 ) -> JsResult<()> {
     let right = pop(&mut frame.stack)?;
     let left = pop(&mut frame.stack)?;
@@ -1980,11 +2004,8 @@ fn binary_int(
         frame.stack.push(JsValue::Int(operation(*left, *right)));
         return Ok(());
     }
-    let value = operation(
-        super::to_int32(super::to_numeric(realm, left)?),
-        super::to_int32(super::to_numeric(realm, right)?),
-    );
-    frame.stack.push(JsValue::Int(value));
+    let value = super::numeric_binary(realm, left, right, op)?;
+    frame.stack.push(value);
     Ok(())
 }
 
@@ -2103,6 +2124,7 @@ fn constant_value(
     match definition.constants.get(index as usize) {
         Some(Constant::Int(value)) => Ok(JsValue::Int(*value)),
         Some(Constant::Number(value)) => Ok(JsValue::number(*value)),
+        Some(Constant::BigInt(value)) => Ok(JsValue::BigInt(value.clone())),
         Some(Constant::String(value)) => Ok(JsValue::String(value.clone())),
         Some(value) => constant_value_slow(realm, value, env),
         None => Err(JsValue::string("InternalError: invalid constant")),
@@ -2158,6 +2180,7 @@ fn constant_value_slow(
         Constant::Int(_) | Constant::Number(_) | Constant::String(_) => {
             unreachable!("fast constants are handled before the slow path")
         }
+        Constant::BigInt(_) => unreachable!("bigint constants are handled before the slow path"),
     }
 }
 

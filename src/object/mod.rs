@@ -96,6 +96,19 @@ pub fn empty_shape() -> Rc<Shape> {
     EMPTY_SHAPE.with(Rc::clone)
 }
 
+/// Distinct empty shape for proxy objects so inline caches can never mistake
+/// a proxy for an ordinary empty object.
+pub(crate) fn proxy_shape() -> Rc<Shape> {
+    thread_local! {
+        static PROXY_SHAPE: Rc<Shape> = Rc::new(Shape {
+            id: next_shape_id(),
+            keys: Vec::new(),
+            index: OnceCell::new(),
+        });
+    }
+    PROXY_SHAPE.with(Rc::clone)
+}
+
 /// Shared initial shape of every function object (`length`, `name`).
 /// Function creation skips two generic property insertions and shape
 /// transition lookups by filling these properties directly.
@@ -799,6 +812,18 @@ impl ObjectData {
         }
     }
 
+    pub fn boxed_bigint(value: crate::bigint::BigInt, prototype: Option<ObjRef>) -> Self {
+        Self {
+            props: PropertyList::new(),
+            weak_refs: WeakRefList::default(),
+            prototype,
+            kind: ObjectKind::BoxedBigInt(value),
+            extensible: true,
+            shape: empty_shape(),
+            is_prototype: false,
+        }
+    }
+
     pub fn map(prototype: Option<ObjRef>, entries: Vec<(JsValue, JsValue)>) -> Self {
         Self {
             props: PropertyList::new(),
@@ -862,7 +887,13 @@ impl ObjectData {
             props: PropertyList::new(),
             weak_refs: WeakRefList::default(),
             prototype,
-            kind: ObjectKind::ArrayBuffer(ArrayBufferData { bytes }),
+            kind: ObjectKind::ArrayBuffer(ArrayBufferData {
+                bytes,
+                detached: false,
+                immutable: false,
+                external: false,
+                owner: None,
+            }),
             extensible: true,
             shape: empty_shape(),
             is_prototype: false,
@@ -928,12 +959,48 @@ impl ObjectData {
         }
     }
 
+    pub fn proxy(target: ObjRef, handler: ObjRef) -> Self {
+        let callable = target.borrow().is_callable();
+        Self {
+            props: PropertyList::new(),
+            weak_refs: WeakRefList::default(),
+            prototype: None,
+            kind: ObjectKind::Proxy(Box::new(ProxyData {
+                target: Some(target),
+                handler: Some(handler),
+                callable,
+            })),
+            extensible: true,
+            shape: proxy_shape(),
+            is_prototype: false,
+        }
+    }
+
+    pub fn is_proxy(&self) -> bool {
+        matches!(self.kind, ObjectKind::Proxy(_))
+    }
+
+    pub fn is_callable(&self) -> bool {
+        match &self.kind {
+            ObjectKind::Function(_) => true,
+            ObjectKind::Proxy(proxy) => proxy.callable,
+            _ => false,
+        }
+    }
+
     pub fn is_function(&self) -> bool {
-        matches!(self.kind, ObjectKind::Function(_))
+        self.is_callable()
     }
 
     pub fn is_array(&self) -> bool {
-        matches!(self.kind, ObjectKind::Array(_))
+        match &self.kind {
+            ObjectKind::Array(_) => true,
+            ObjectKind::Proxy(proxy) => proxy
+                .target
+                .as_ref()
+                .is_some_and(|target| target.borrow().is_array()),
+            _ => false,
+        }
     }
 
     pub fn is_error(&self) -> bool {
@@ -1081,27 +1148,32 @@ impl ObjectData {
     /// `JS_SetPropertyValue` (quickjs.c:10830). Beyond `DENSE_LIMIT` the write
     /// goes through the sparse property map.
     #[inline(always)]
-    pub fn set_index_value(&mut self, realm: &mut Realm, index: i32, value: &JsValue) -> bool {
+    pub fn set_index_value(
+        &mut self,
+        realm: &mut Realm,
+        index: i32,
+        value: &JsValue,
+    ) -> JsResult<bool> {
         if index < 0 {
-            return false;
+            return Ok(false);
         }
         let index = index as usize;
         match &mut self.kind {
             ObjectKind::Array(data) if index < data.items.len() => {
                 data.items[index] = Some(value.clone());
-                true
+                Ok(true)
             }
             ObjectKind::Array(data) if index < crate::coerce::DENSE_LIMIT => {
                 data.items.resize(index + 1, None);
                 data.items[index] = Some(value.clone());
                 data.length = data.length.max(index + 1);
-                true
+                Ok(true)
             }
             ObjectKind::TypedArray(data) if index < data.length => {
-                data.set(realm, index, value);
-                true
+                data.set(realm, index, value)?;
+                Ok(true)
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 
@@ -1211,7 +1283,7 @@ impl ObjectData {
     /// Resolves a property without invoking accessors, so callers can drop the
     /// `RefCell` borrow before re-entering the VM. QuickJS performs the same
     /// split between lookup and `JS_GetPropertyInternal` (quickjs.c:9110).
-    pub fn resolve_property(&self, key: &PropKey) -> ResolvedProperty {
+    pub fn resolve_own_property(&self, key: &PropKey) -> ResolvedProperty {
         if let Some(value) = self.get_array_value(key) {
             let writable = match &self.kind {
                 ObjectKind::Array(_) => true,
@@ -1238,6 +1310,14 @@ impl ObjectData {
                 writable: property.writable(),
                 own: true,
             };
+        }
+        ResolvedProperty::Missing
+    }
+
+    pub fn resolve_property(&self, key: &PropKey) -> ResolvedProperty {
+        let own = self.resolve_own_property(key);
+        if !matches!(own, ResolvedProperty::Missing) {
+            return own;
         }
         match &self.prototype {
             Some(prototype) => {

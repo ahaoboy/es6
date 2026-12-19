@@ -104,7 +104,7 @@ impl ObjectData {
             match &self.kind {
                 ObjectKind::TypedArray(data) => {
                     if *index < data.length {
-                        data.set(realm, *index, value);
+                        data.set(realm, *index, value)?;
                         return Ok(Some(()));
                     }
                     return Ok(None);
@@ -143,7 +143,7 @@ impl ObjectData {
             && let Some(index) = key_to_index(text)
             && index < data.length
         {
-            data.set(realm, index, value);
+            data.set(realm, index, value)?;
             return Ok(Some(()));
         }
         if let ObjectKind::Array(data) = &mut self.kind {

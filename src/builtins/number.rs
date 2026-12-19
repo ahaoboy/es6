@@ -45,7 +45,16 @@ fn number(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<
     let value = if arguments.is_empty() {
         0.0
     } else {
-        crate::vm::to_number(realm, arg(arguments, 0))?
+        let argument = arg(arguments, 0);
+        if let JsValue::BigInt(value) = &argument {
+            value.to_f64()
+        } else if let JsValue::Object(object) = &argument
+            && let ObjectKind::BoxedBigInt(value) = &object.borrow().kind
+        {
+            value.to_f64()
+        } else {
+            crate::vm::to_number(realm, argument)?
+        }
     };
     if this.is_object() && !this.is_function() {
         return Ok(JsValue::Object(realm.boxed_number(value)));

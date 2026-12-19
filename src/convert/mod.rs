@@ -95,6 +95,7 @@ pub(super) fn type_name(raw: &JsValue) -> &'static str {
         JsValue::Int(_) | JsValue::Float(_) => "number",
         JsValue::String(_) => "string",
         JsValue::Symbol(_) => "symbol",
+        JsValue::BigInt(_) => "bigint",
         JsValue::Object(object) if object.borrow().is_array() => "array",
         JsValue::Object(object) if object.borrow().is_function() => "function",
         JsValue::Object(_) => "object",

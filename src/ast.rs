@@ -425,6 +425,7 @@ pub enum Literal {
     Null,
     Bool(bool),
     Number(f64),
+    BigInt(StrId),
     String(StrId),
     Regex { source: StrId, flags: StrId },
 }

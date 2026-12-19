@@ -203,6 +203,7 @@ impl<'de> Deserializer<'de> for JsValue {
             JsValue::Float(value) => visitor.visit_f64(value),
             JsValue::String(value) => visitor.visit_string(value.to_string()),
             JsValue::Symbol(_) => Err(Error::message("symbols cannot be deserialized")),
+            JsValue::BigInt(_) => Err(Error::message("bigints cannot be deserialized")),
             JsValue::Object(object) => match object_shape(&object) {
                 ObjectShape::Sequence => JsValue::Object(object).deserialize_seq(visitor),
                 ObjectShape::Map => JsValue::Object(object).deserialize_map(visitor),

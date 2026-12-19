@@ -13,6 +13,7 @@ pub fn install(realm: &mut Realm) {
         "hasInstance",
         "species",
         "match",
+        "matchAll",
         "replace",
         "search",
         "split",
@@ -30,16 +31,24 @@ pub fn install(realm: &mut Realm) {
     define_accessor(realm, &prototype, "description", description, None);
 }
 
-fn constructor(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
-    let description = if arg(arguments, 0).is_undefined() {
-        String::new()
-    } else {
-        crate::vm::to_string(realm, arg(arguments, 0))?
-    };
+fn constructor(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
+    if this.is_object() && !this.is_function() {
+        return Err(realm.type_error("Symbol is not a constructor"));
+    }
+    if arg(arguments, 0).is_undefined() {
+        return Ok(realm.symbol_without_description());
+    }
+    if arg(arguments, 0).is_symbol() {
+        return Err(realm.type_error("Cannot convert a Symbol value to a string"));
+    }
+    let description = crate::vm::to_string(realm, arg(arguments, 0))?;
     Ok(realm.symbol(&description))
 }
 
 fn symbol_for(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
+    if arg(arguments, 0).is_symbol() {
+        return Err(realm.type_error("Cannot convert a Symbol value to a string"));
+    }
     let key = crate::vm::to_string(realm, arg(arguments, 0))?;
     if let Some(id) = realm.symbol_registry.get(&key) {
         return Ok(JsValue::Symbol(*id));
@@ -65,12 +74,11 @@ fn description(realm: &mut Realm, this: &JsValue, _arguments: &[JsValue]) -> JsR
     let JsValue::Symbol(id) = this else {
         return Err(realm.type_error("Not a symbol"));
     };
-    // An empty description is `undefined`, not the empty string
+    // Absent description is `undefined`; `Symbol("")` keeps an empty string
     // (ES2022 20.4.3.2).
-    let description = realm.symbol_description(*id);
-    if description.is_empty() {
+    let Some(description) = realm.symbol_description_opt(*id) else {
         return Ok(JsValue::Undefined);
-    }
+    };
     Ok(JsValue::string(description.to_string()))
 }
 

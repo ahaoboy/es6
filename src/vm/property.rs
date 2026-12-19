@@ -5,7 +5,7 @@
 //! (quickjs.c:10818); the caches mirror `JSPropCacheEntry`.
 
 use super::ValueStack;
-use super::call::call_value;
+use super::call::{call_value, get_property_receiver};
 use super::ops::pop;
 use crate::bytecode::{Constant, FunctionDef};
 use crate::object::{PropCache, PropKey, Property, ResolvedProperty};
@@ -16,9 +16,12 @@ use crate::value::{JsResult, JsValue};
 pub fn get_value_property(realm: &mut Realm, value: &JsValue, key: &PropKey) -> JsResult<JsValue> {
     match value {
         JsValue::Object(object) => {
-            let (resolved, needs_prototype) = {
+            if object.get_unchecked().is_proxy() {
+                return super::proxy::proxy_get(realm, object, key, value);
+            }
+            let (resolved, needs_prototype, prototype) = {
                 let data = object.borrow();
-                let resolved = data.resolve_property(key);
+                let resolved = data.resolve_own_property(key);
                 // Constructable functions materialize `.prototype` on first
                 // access instead of at creation.
                 let needs_prototype = matches!(resolved, ResolvedProperty::Missing)
@@ -28,7 +31,7 @@ pub fn get_value_property(realm: &mut Realm, value: &JsValue, key: &PropKey) -> 
                         crate::object::ObjectKind::Function(function)
                             if function.is_constructable() && function.prototype.borrow().is_none()
                     );
-                (resolved, needs_prototype)
+                (resolved, needs_prototype, data.prototype.clone())
             };
             if needs_prototype {
                 let function = match &object.borrow().kind {
@@ -46,7 +49,15 @@ pub fn get_value_property(realm: &mut Realm, value: &JsValue, key: &PropKey) -> 
                 crate::object::ResolvedProperty::Accessor { get: None, .. } => {
                     Ok(JsValue::Undefined)
                 }
-                crate::object::ResolvedProperty::Missing => Ok(JsValue::Undefined),
+                crate::object::ResolvedProperty::Missing => match prototype {
+                    Some(prototype) => super::call::get_property_receiver(
+                        realm,
+                        &JsValue::Object(prototype),
+                        key,
+                        value,
+                    ),
+                    None => Ok(JsValue::Undefined),
+                },
             }
         }
         JsValue::String(text_value) => {
@@ -80,6 +91,10 @@ pub fn get_value_property(realm: &mut Realm, value: &JsValue, key: &PropKey) -> 
         }
         JsValue::Symbol(_) => {
             let prototype = realm.symbol_proto.clone();
+            super::call::get_property_receiver(realm, &JsValue::Object(prototype), key, value)
+        }
+        JsValue::BigInt(_) => {
+            let prototype = realm.bigint_proto.clone();
             super::call::get_property_receiver(realm, &JsValue::Object(prototype), key, value)
         }
         JsValue::Undefined | JsValue::Null => Err(realm.type_error(format!(
@@ -203,7 +218,7 @@ fn cached_get_const_slow(
             return Ok(JsValue::string(ch));
         }
         let prototype = JsValue::Object(realm.string_proto.clone());
-        return cached_get_property(realm, &prototype, &key, cache);
+        return cached_get_property_receiver(realm, &prototype, &key, cache, object);
     }
     if let JsValue::Object(object_ref) = object {
         let data = object_ref.borrow();
@@ -248,15 +263,19 @@ fn cached_get_const_slow(
     }
     if matches!(object, JsValue::Bool(_)) {
         let prototype = JsValue::Object(realm.boolean_proto.clone());
-        return cached_get_property(realm, &prototype, &key, cache);
+        return cached_get_property_receiver(realm, &prototype, &key, cache, object);
     }
     if matches!(object, JsValue::Int(_) | JsValue::Float(_)) {
         let prototype = JsValue::Object(realm.number_proto.clone());
-        return cached_get_property(realm, &prototype, &key, cache);
+        return cached_get_property_receiver(realm, &prototype, &key, cache, object);
     }
     if matches!(object, JsValue::Symbol(_)) {
         let prototype = JsValue::Object(realm.symbol_proto.clone());
-        return cached_get_property(realm, &prototype, &key, cache);
+        return cached_get_property_receiver(realm, &prototype, &key, cache, object);
+    }
+    if matches!(object, JsValue::BigInt(_)) {
+        let prototype = JsValue::Object(realm.bigint_proto.clone());
+        return cached_get_property_receiver(realm, &prototype, &key, cache, object);
     }
     if matches!(object, JsValue::Undefined | JsValue::Null) {
         return get_value_property(realm, object, &key);
@@ -368,6 +387,17 @@ pub(crate) fn cached_get_property(
     key: &PropKey,
     cache: &std::cell::RefCell<PropCache>,
 ) -> JsResult<JsValue> {
+    cached_get_property_receiver(realm, object, key, cache, object)
+}
+
+#[inline]
+fn cached_get_property_receiver(
+    realm: &mut Realm,
+    object: &JsValue,
+    key: &PropKey,
+    cache: &std::cell::RefCell<PropCache>,
+    receiver: &JsValue,
+) -> JsResult<JsValue> {
     if let JsValue::Object(object_ref) = object {
         let data = object_ref.borrow();
         let entry = cache.borrow();
@@ -400,7 +430,7 @@ pub(crate) fn cached_get_property(
                 drop(entry);
                 drop(data);
                 return match getter {
-                    Some(getter) => call_value(realm, getter, object.clone(), &[]),
+                    Some(getter) => call_value(realm, getter, receiver.clone(), &[]),
                     None => Ok(value),
                 };
             }
@@ -408,7 +438,7 @@ pub(crate) fn cached_get_property(
         drop(entry);
         drop(data);
     }
-    let value = get_value_property(realm, object, key)?;
+    let value = get_property_receiver(realm, object, key, receiver)?;
     if let JsValue::Object(object_ref) = object {
         let receiver = object_ref.borrow();
         if let Some(index) = receiver.lookup(key) {
@@ -575,7 +605,7 @@ pub(crate) fn set_element_value(
 ) -> JsResult<()> {
     if let (JsValue::Object(object), JsValue::Int(index)) = (object, &key)
         && *index >= 0
-        && object.borrow_mut().set_index_value(realm, *index, &value)
+        && object.borrow_mut().set_index_value(realm, *index, &value)?
     {
         return Ok(());
     }
@@ -589,10 +619,21 @@ pub fn set_value_property(
     value: &JsValue,
     key: &PropKey,
     new_value: JsValue,
-    _strict: bool,
+    strict: bool,
 ) -> JsResult<()> {
     match value {
         JsValue::Object(object) => {
+            if object.get_unchecked().is_proxy() {
+                super::proxy::proxy_set(
+                    realm,
+                    object,
+                    key,
+                    new_value,
+                    value,
+                    strict,
+                )?;
+                return Ok(());
+            }
             let canonical = key.canonical();
             let prototype = object.borrow().prototype.clone();
             let mut data = object.borrow_mut();
@@ -616,27 +657,42 @@ pub fn set_value_property(
             let extensible = data.extensible;
             drop(data);
 
-            if let Some(prototype) = prototype
-                && prototype.borrow().has_property(&canonical)
-            {
-                let resolved = prototype.borrow().resolve_property(&canonical);
-                match resolved {
-                    crate::object::ResolvedProperty::Accessor {
-                        set: Some(setter), ..
-                    } => {
-                        call_value(realm, setter, value.clone(), &[new_value])?;
-                    }
-                    crate::object::ResolvedProperty::Accessor { set: None, .. } => {}
-                    crate::object::ResolvedProperty::Data { writable, .. } => {
-                        if writable && extensible {
-                            object
-                                .borrow_mut()
-                                .define(canonical.clone(), Property::data(new_value));
-                        }
-                    }
-                    crate::object::ResolvedProperty::Missing => {}
+            if let Some(prototype) = prototype {
+                if prototype.get_unchecked().is_proxy() {
+                    super::proxy::proxy_set(
+                        realm,
+                        &prototype,
+                        &canonical,
+                        new_value,
+                        value,
+                        strict,
+                    )?;
+                    return Ok(());
                 }
-                return Ok(());
+                if super::proxy::has_property_value(
+                    realm,
+                    &JsValue::Object(prototype.clone()),
+                    &canonical,
+                )? {
+                    let resolved = prototype.borrow().resolve_property(&canonical);
+                    match resolved {
+                        crate::object::ResolvedProperty::Accessor {
+                            set: Some(setter), ..
+                        } => {
+                            call_value(realm, setter, value.clone(), &[new_value])?;
+                        }
+                        crate::object::ResolvedProperty::Accessor { set: None, .. } => {}
+                        crate::object::ResolvedProperty::Data { writable, .. } => {
+                            if writable && extensible {
+                                object
+                                    .borrow_mut()
+                                    .define(canonical.clone(), Property::data(new_value));
+                            }
+                        }
+                        crate::object::ResolvedProperty::Missing => {}
+                    }
+                    return Ok(());
+                }
             }
             if extensible {
                 object
@@ -650,7 +706,7 @@ pub fn set_value_property(
             if value.is_null() { "null" } else { "undefined" },
             display_key(key)
         ))),
-        JsValue::Symbol(_) => Ok(()),
+        JsValue::Symbol(_) | JsValue::BigInt(_) => Ok(()),
         _ => Ok(()),
     }
 }
@@ -750,6 +806,7 @@ pub(crate) fn property_key_from_constant(
         Some(Constant::String(value)) => Ok(crate::object::key_from_string(value.clone())),
         Some(Constant::Int(value)) => Ok(PropKey::from(value.to_string())),
         Some(Constant::Number(value)) => Ok(PropKey::from(super::format_number(*value))),
+        Some(Constant::BigInt(value)) => Ok(PropKey::from(value.to_decimal_string())),
         _ => Err(JsValue::string("InternalError: invalid property constant")),
     }
 }

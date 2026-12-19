@@ -89,6 +89,7 @@ fn constructor(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsR
             Ok(JsValue::Object(realm.boxed_number(value)))
         }
         JsValue::Bool(value) => Ok(JsValue::Object(realm.boxed_bool(value))),
+        JsValue::BigInt(value) => Ok(JsValue::Object(realm.boxed_bigint(value))),
         JsValue::Symbol(value) => Ok(JsValue::Symbol(value)),
     }
 }
@@ -109,6 +110,8 @@ fn to_string(realm: &mut Realm, this: &JsValue, _arguments: &[JsValue]) -> JsRes
             JsValue::String(_) => "String",
             JsValue::Int(_) | JsValue::Float(_) => "Number",
             JsValue::Bool(_) => "Boolean",
+            JsValue::BigInt(_) => "BigInt",
+            JsValue::Symbol(_) => "Symbol",
             _ => "Object",
         }
     )))
@@ -121,26 +124,25 @@ fn value_of(_realm: &mut Realm, this: &JsValue, _arguments: &[JsValue]) -> JsRes
 fn has_own_property(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
     let object = require_object(realm, this)?;
     let key = crate::vm::to_property_key(realm, arg(arguments, 0))?;
-    Ok(JsValue::Bool(object.to_ref().borrow().has_own(&key)))
+    let object = JsValue::Object(object.to_ref());
+    Ok(JsValue::Bool(crate::vm::proxy::has_own_value(
+        realm, &object, &key,
+    )?))
 }
 
 fn is_prototype_of(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
-    let target = match arg(arguments, 0) {
-        JsValue::Object(object) => object,
-        _ => return Ok(JsValue::Bool(false)),
-    };
+    let value = arg(arguments, 0);
     let Some(prototype) = this.as_object() else {
         return Ok(JsValue::Bool(false));
     };
-    let mut current = target.borrow().prototype.clone();
-    while let Some(object) = current {
-        if Gc::ptr_eq(&object, &prototype.to_ref()) {
-            return Ok(JsValue::Bool(true));
-        }
-        current = object.borrow().prototype.clone();
+    if !value.is_object() {
+        return Ok(JsValue::Bool(false));
     }
-    let _ = realm;
-    Ok(JsValue::Bool(false))
+    Ok(JsValue::Bool(crate::vm::proxy::prototype_chain_contains(
+        realm,
+        value,
+        &prototype.to_ref(),
+    )?))
 }
 
 fn property_is_enumerable(
@@ -149,42 +151,33 @@ fn property_is_enumerable(
     arguments: &[JsValue],
 ) -> JsResult<JsValue> {
     let object = require_object(realm, this)?;
+    let object = JsValue::Object(object.to_ref());
     let key = crate::vm::to_property_key(realm, arg(arguments, 0))?;
-    let data = object.to_ref();
-    let data = data.borrow();
-    let enumerable = data
-        .get_own(&key)
-        .map(|property| property.enumerable())
-        .unwrap_or_else(|| {
-            if let crate::object::ObjectKind::Array(array) = &data.kind {
-                key.index().is_some_and(|index| index < array.length)
-            } else {
-                false
-            }
-        });
-    Ok(JsValue::Bool(enumerable))
+    let descriptor =
+        crate::vm::proxy::get_own_property_descriptor_value(realm, &object, &key)?;
+    if descriptor.is_undefined() {
+        return Ok(JsValue::Bool(false));
+    }
+    let enumerable = crate::vm::get_value_property(
+        realm,
+        &descriptor,
+        &PropKey::from("enumerable"),
+    )?;
+    Ok(JsValue::Bool(crate::vm::to_boolean(&enumerable)))
 }
 
 fn get_proto(realm: &mut Realm, this: &JsValue, _arguments: &[JsValue]) -> JsResult<JsValue> {
-    let object = require_object(realm, this)?;
-    let proto = object.to_ref().borrow().prototype.clone();
-    Ok(proto.map(JsValue::Object).unwrap_or(JsValue::Undefined))
+    let _object = require_object(realm, this)?;
+    crate::vm::proxy::get_prototype_of_value(realm, this)
 }
 
 fn set_proto(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
-    let object = require_object(realm, this)?;
-    match arg(arguments, 0) {
-        JsValue::Object(proto) => {
-            if crate::object::would_create_cycle(&object.to_ref(), &proto) {
-                return Err(realm.type_error("Cyclic prototype chain"));
-            }
-            object.to_ref().borrow_mut().set_proto(Some(proto));
-        }
-        JsValue::Null => object.to_ref().borrow_mut().set_proto(None),
-        _ => {
-            return Err(realm.type_error("Object prototype may only be an Object or null"));
-        }
+    let _object = require_object(realm, this)?;
+    let proto = arg(arguments, 0);
+    if !proto.is_object() && !proto.is_null() {
+        return Err(realm.type_error("Object prototype may only be an Object or null"));
     }
+    crate::vm::proxy::set_prototype_of_value(realm, this, proto)?;
     Ok(this.clone())
 }
 
@@ -206,6 +199,10 @@ fn to_object_value(realm: &mut Realm, value: &JsValue) -> JsResult<JsValue> {
             let object = realm.boxed_bool(*flag);
             Ok(JsValue::Object(object))
         }
+        JsValue::BigInt(value) => {
+            let object = realm.boxed_bigint(value.clone());
+            Ok(JsValue::Object(object))
+        }
         JsValue::Symbol(_) | JsValue::Undefined | JsValue::Null => {
             Err(realm.type_error("Cannot convert undefined or null to object"))
         }
@@ -214,11 +211,7 @@ fn to_object_value(realm: &mut Realm, value: &JsValue) -> JsResult<JsValue> {
 
 fn keys(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
     let source = to_object_value(realm, &arg(arguments, 0))?;
-    let object = require_object(realm, &source)?;
-    let keys = object
-        .to_ref()
-        .borrow()
-        .enumerable_keys()
+    let keys = crate::vm::proxy::enumerable_own_keys_value(realm, &source)?
         .into_iter()
         .filter_map(|key| key.to_rc_string().map(JsValue::String))
         .collect();
@@ -227,10 +220,12 @@ fn keys(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<J
 
 fn values(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
     let source = to_object_value(realm, &arg(arguments, 0))?;
-    let object = require_object(realm, &source)?;
     let mut result = Vec::new();
-    let keys = object.to_ref().borrow().enumerable_keys();
+    let keys = crate::vm::proxy::enumerable_own_keys_value(realm, &source)?;
     for key in keys {
+        if key.to_rc_string().is_none() {
+            continue;
+        }
         result.push(crate::vm::get_value_property(realm, &source, &key)?);
     }
     Ok(JsValue::Object(realm.array(result)))
@@ -238,15 +233,14 @@ fn values(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult
 
 fn entries(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
     let source = to_object_value(realm, &arg(arguments, 0))?;
-    let object = require_object(realm, &source)?;
     let mut result = Vec::new();
-    let keys = object.to_ref().borrow().enumerable_keys();
+    let keys = crate::vm::proxy::enumerable_own_keys_value(realm, &source)?;
     for key in keys {
+        let Some(name) = key.to_rc_string() else {
+            continue;
+        };
         let value = crate::vm::get_value_property(realm, &source, &key)?;
-        let entry = realm.array(vec![
-            JsValue::String(key.to_rc_string().unwrap_or_default()),
-            value,
-        ]);
+        let entry = realm.array(vec![JsValue::String(name), value]);
         result.push(JsValue::Object(entry));
     }
     Ok(JsValue::Object(realm.array(result)))
@@ -257,14 +251,15 @@ fn assign(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult
     if target.is_nullish() {
         return Err(realm.type_error("Cannot convert undefined or null to object"));
     }
+    let target = to_object_value(realm, &target)?;
     for source in arguments.iter().skip(1) {
         if source.is_nullish() {
             continue;
         }
-        let object = require_object(realm, source)?;
-        let keys = object.to_ref().borrow().enumerable_keys();
+        let source = to_object_value(realm, source)?;
+        let keys = crate::vm::proxy::enumerable_own_keys_value(realm, &source)?;
         for key in keys {
-            let value = crate::vm::get_value_property(realm, source, &key)?;
+            let value = crate::vm::get_value_property(realm, &source, &key)?;
             crate::vm::set_value_property(realm, &target, &key, value, true)?;
         }
     }
@@ -290,39 +285,39 @@ fn create(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult
 
 fn get_proto_of(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
     let object = to_object(realm, arg(arguments, 0))?;
-    Ok(object
-        .to_ref()
-        .borrow()
-        .prototype
-        .clone()
-        .map(JsValue::Object)
-        .unwrap_or(JsValue::Null))
+    crate::vm::proxy::get_prototype_of_value(realm, &JsValue::Object(object.to_ref()))
 }
 
 fn set_proto_of(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
-    let object = require_object(realm, &arg(arguments, 0))?;
-    match arg(arguments, 1) {
-        JsValue::Object(prototype) => {
-            if crate::object::would_create_cycle(&object.to_ref(), &prototype) {
-                return Err(realm.type_error("Cyclic prototype chain"));
-            }
-            object.to_ref().borrow_mut().set_proto(Some(prototype));
-        }
-        JsValue::Null => object.to_ref().borrow_mut().set_proto(None),
-        _ => return Err(realm.type_error("Object prototype may only be an Object or null")),
+    let target = arg(arguments, 0);
+    let object = require_object(realm, &target)?;
+    let proto = arg(arguments, 1);
+    if !proto.is_object() && !proto.is_null() {
+        return Err(realm.type_error("Object prototype may only be an Object or null"));
     }
-    Ok(arg(arguments, 0))
+    let object = JsValue::Object(object.to_ref());
+    if !crate::vm::proxy::set_prototype_of_value(realm, &object, proto)? {
+        return Err(realm.type_error("Cannot set prototype"));
+    }
+    Ok(target)
 }
 
 fn define_property(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
-    let object = require_object(realm, &arg(arguments, 0))?;
+    let target = arg(arguments, 0);
+    let object = require_object(realm, &target)?;
+    let object = JsValue::Object(object.to_ref());
     let key = crate::vm::to_property_key(realm, arg(arguments, 1))?;
-    let descriptor = require_object(realm, &arg(arguments, 2))?;
-    let descriptor_value = JsValue::Object(descriptor.to_ref());
-    let existing = object.to_ref().borrow().get_own(&key).cloned();
-    let property = descriptor_from_object(realm, &descriptor_value, existing)?;
-    object.to_ref().borrow_mut().define(key, property);
-    Ok(arg(arguments, 0))
+    let descriptor = arg(arguments, 2);
+    if !descriptor.is_object() {
+        return Err(realm.type_error("Property description must be an object"));
+    }
+    let ok = crate::vm::proxy::define_property_value(
+        realm, &object, &key, &descriptor, true,
+    )?;
+    if !ok {
+        return Err(realm.type_error("Cannot define property"));
+    }
+    Ok(target)
 }
 
 fn define_properties(
@@ -330,22 +325,28 @@ fn define_properties(
     _this: &JsValue,
     arguments: &[JsValue],
 ) -> JsResult<JsValue> {
-    let object = require_object(realm, &arg(arguments, 0))?;
-    let descriptors = require_object(realm, &arg(arguments, 1))?;
-    let keys = descriptors.to_ref().borrow().enumerable_keys();
+    let target = arg(arguments, 0);
+    let object = require_object(realm, &target)?;
+    let object = JsValue::Object(object.to_ref());
+    let descriptors = arg(arguments, 1);
+    let _descriptors_object = require_object(realm, &descriptors)?;
+    let keys = crate::vm::proxy::enumerable_own_keys_value(realm, &descriptors)?;
     for key in keys {
-        let descriptor =
-            crate::vm::get_value_property(realm, &JsValue::Object(descriptors.to_ref()), &key)?;
-        let descriptor = require_object(realm, &descriptor)?;
-        let existing = object.to_ref().borrow().get_own(&key).cloned();
-        let property =
-            descriptor_from_object(realm, &JsValue::Object(descriptor.to_ref()), existing)?;
-        object.to_ref().borrow_mut().define(key, property);
+        let descriptor = crate::vm::get_value_property(realm, &descriptors, &key)?;
+        if !descriptor.is_object() {
+            return Err(realm.type_error("Property description must be an object"));
+        }
+        let ok = crate::vm::proxy::define_property_value(
+            realm, &object, &key, &descriptor, true,
+        )?;
+        if !ok {
+            return Err(realm.type_error("Cannot define property"));
+        }
     }
-    Ok(arg(arguments, 0))
+    Ok(target)
 }
 
-fn descriptor_from_object(
+pub(crate) fn descriptor_from_object(
     realm: &mut Realm,
     descriptor: &JsValue,
     existing: Option<Property>,
@@ -432,6 +433,7 @@ fn to_object(realm: &mut Realm, value: JsValue) -> JsResult<Object> {
         JsValue::Int(value) => Ok(Object::from_ref(realm.boxed_number(value as f64))),
         JsValue::Float(value) => Ok(Object::from_ref(realm.boxed_number(value))),
         JsValue::Bool(value) => Ok(Object::from_ref(realm.boxed_bool(value))),
+        JsValue::BigInt(value) => Ok(Object::from_ref(realm.boxed_bigint(value))),
         JsValue::Null | JsValue::Undefined => {
             Err(realm.type_error("Cannot convert undefined or null to object"))
         }
@@ -446,56 +448,11 @@ fn get_own_property_descriptor(
 ) -> JsResult<JsValue> {
     let object = to_object(realm, arg(arguments, 0))?;
     let key = crate::vm::to_property_key(realm, arg(arguments, 1))?;
-    let value = match object.to_ref().borrow().get_own_value(&key) {
-        Some(value) => value,
-        None => return Ok(JsValue::Undefined),
-    };
-    let (writable, enumerable, configurable, get, set, accessor) = {
-        let data = object.to_ref();
-        let data = data.borrow();
-        match data.get_own(&key) {
-            Some(property) => (
-                property.writable(),
-                property.enumerable(),
-                property.configurable(),
-                property.getter_owned(),
-                property.setter_owned(),
-                property.is_accessor(),
-            ),
-            // Virtual properties: dense elements and exotic built-in
-            // fields, with the attribute sets of ES2022 10.4.
-            None => match (&data.kind, key.index(), key.as_str()) {
-                (ObjectKind::Array(_), _, Some("length")) => {
-                    (true, false, false, None, None, false)
-                }
-                (ObjectKind::Array(_), Some(_), _) => (true, true, true, None, None, false),
-                (ObjectKind::BoxedString(_), Some(_), _) => (false, true, false, None, None, false),
-                (ObjectKind::BoxedString(_), _, Some("length")) => {
-                    (false, false, false, None, None, false)
-                }
-                (
-                    ObjectKind::TypedArray(_),
-                    _,
-                    Some("length" | "byteLength" | "byteOffset" | "buffer"),
-                ) => (false, false, false, None, None, false),
-                (ObjectKind::TypedArray(_), Some(_), _) => (true, true, false, None, None, false),
-                _ => (true, true, true, None, None, false),
-            },
-        }
-    };
-    let descriptor = realm.object();
-    if accessor {
-        // Accessor descriptors always expose both `get` and `set`; absent
-        // functions are `undefined` (ES2022 6.2.5.1).
-        define_value(&descriptor, "get", get.unwrap_or(JsValue::Undefined));
-        define_value(&descriptor, "set", set.unwrap_or(JsValue::Undefined));
-    } else {
-        define_value(&descriptor, "value", value);
-        define_value(&descriptor, "writable", JsValue::Bool(writable));
-    }
-    define_value(&descriptor, "enumerable", JsValue::Bool(enumerable));
-    define_value(&descriptor, "configurable", JsValue::Bool(configurable));
-    Ok(JsValue::Object(descriptor))
+    crate::vm::proxy::get_own_property_descriptor_value(
+        realm,
+        &JsValue::Object(object.to_ref()),
+        &key,
+    )
 }
 
 fn get_own_property_descriptors(
@@ -504,20 +461,14 @@ fn get_own_property_descriptors(
     arguments: &[JsValue],
 ) -> JsResult<JsValue> {
     let object = to_object(realm, arg(arguments, 0))?;
+    let object = JsValue::Object(object.to_ref());
     let result = realm.object();
-    let keys = object.to_ref().borrow().own_keys();
+    let keys = crate::vm::proxy::own_keys_value(realm, &object)?;
     for key in keys {
-        if let JsValue::Object(descriptor) = get_own_property_descriptor(
-            realm,
-            &JsValue::Undefined,
-            &[
-                JsValue::Object(object.to_ref()),
-                JsValue::String(key.to_rc_string().unwrap_or_default()),
-            ],
-        )? {
-            result
-                .borrow_mut()
-                .define(key, Property::data(JsValue::Object(descriptor)));
+        let descriptor =
+            crate::vm::proxy::get_own_property_descriptor_value(realm, &object, &key)?;
+        if !descriptor.is_undefined() {
+            result.borrow_mut().define(key, Property::data(descriptor));
         }
     }
     Ok(JsValue::Object(result))
@@ -529,10 +480,8 @@ fn get_own_property_names(
     arguments: &[JsValue],
 ) -> JsResult<JsValue> {
     let object = to_object(realm, arg(arguments, 0))?;
-    let keys = object
-        .to_ref()
-        .borrow()
-        .own_keys()
+    let object = JsValue::Object(object.to_ref());
+    let keys = crate::vm::proxy::own_keys_value(realm, &object)?
         .into_iter()
         .filter_map(|key| key.to_rc_string().map(JsValue::String))
         .collect();
@@ -545,10 +494,8 @@ fn get_own_property_symbols(
     arguments: &[JsValue],
 ) -> JsResult<JsValue> {
     let object = to_object(realm, arg(arguments, 0))?;
-    let symbols = object
-        .to_ref()
-        .borrow()
-        .own_keys()
+    let object = JsValue::Object(object.to_ref());
+    let symbols = crate::vm::proxy::own_keys_value(realm, &object)?
         .into_iter()
         .filter_map(|key| match key {
             PropKey::Symbol(id) => Some(JsValue::Symbol(id)),
@@ -559,49 +506,207 @@ fn get_own_property_symbols(
 }
 
 fn freeze(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
-    let object = require_object(realm, &arg(arguments, 0))?;
+    let target = arg(arguments, 0);
+    let object = require_object(realm, &target)?;
     let reference = object.to_ref();
+    if reference.borrow().is_proxy() {
+        let object_value = JsValue::Object(reference);
+        if !crate::vm::proxy::prevent_extensions_value(realm, &object_value)? {
+            return Err(realm.type_error("Cannot prevent extensions"));
+        }
+        let keys = crate::vm::proxy::own_keys_value(realm, &object_value)?;
+        for key in keys {
+            let descriptor = crate::vm::proxy::get_own_property_descriptor_value(
+                realm,
+                &object_value,
+                &key,
+            )?;
+            if descriptor.is_undefined() {
+                continue;
+            }
+            define_frozen_property(realm, &object_value, &key, &descriptor, true)?;
+        }
+        return Ok(object_value);
+    }
     let mut data = reference.borrow_mut();
     data.extensible = false;
     for property in data.props.iter_mut() {
         property.set_writable(false);
         property.set_configurable(false);
     }
+    drop(data);
     let _ = realm;
-    Ok(JsValue::Object(object.to_ref()))
+    Ok(JsValue::Object(reference))
+}
+
+fn define_frozen_property(
+    realm: &mut Realm,
+    object: &JsValue,
+    key: &PropKey,
+    descriptor: &JsValue,
+    writable_false: bool,
+) -> JsResult<()> {
+    let is_accessor = descriptor_has(realm, descriptor, "get")
+        || descriptor_has(realm, descriptor, "set");
+    let next = realm.object();
+    {
+        let mut data = next.borrow_mut();
+        if is_accessor {
+            let get = crate::vm::get_value_property(realm, descriptor, &PropKey::from("get"))?;
+            let set = crate::vm::get_value_property(realm, descriptor, &PropKey::from("set"))?;
+            data.define("get", Property::data(get));
+            data.define("set", Property::data(set));
+        } else {
+            let value = crate::vm::get_value_property(realm, descriptor, &PropKey::from("value"))?;
+            data.define("value", Property::data(value));
+            let writable = if writable_false {
+                false
+            } else {
+                let writable = crate::vm::get_value_property(
+                    realm,
+                    descriptor,
+                    &PropKey::from("writable"),
+                )?;
+                crate::vm::to_boolean(&writable)
+            };
+            data.define("writable", Property::data(JsValue::Bool(writable)));
+        }
+        let enumerable =
+            crate::vm::get_value_property(realm, descriptor, &PropKey::from("enumerable"))?;
+        data.define("enumerable", Property::data(enumerable));
+        data.define("configurable", Property::data(JsValue::Bool(false)));
+    }
+    let next = JsValue::Object(next);
+    let ok = crate::vm::proxy::define_property_value(realm, object, key, &next, true)?;
+    if !ok {
+        return Err(realm.type_error("Cannot redefine property"));
+    }
+    Ok(())
+}
+
+fn descriptor_has(realm: &mut Realm, descriptor: &JsValue, key: &str) -> bool {
+    match crate::vm::get_value_property(realm, descriptor, &PropKey::from(key)) {
+        Ok(value) => !value.is_undefined(),
+        Err(_) => false,
+    }
 }
 
 fn is_frozen(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
-    let object = require_object(realm, &arg(arguments, 0))?;
-    let data = object.to_ref();
-    let data = data.borrow();
+    let target = arg(arguments, 0);
+    let object = require_object(realm, &target)?;
+    let reference = object.to_ref();
+    if reference.borrow().is_proxy() {
+        let object_value = JsValue::Object(reference);
+        if crate::vm::proxy::is_extensible_value(realm, &object_value)? {
+            return Ok(JsValue::Bool(false));
+        }
+        let keys = crate::vm::proxy::own_keys_value(realm, &object_value)?;
+        for key in keys {
+            let descriptor = crate::vm::proxy::get_own_property_descriptor_value(
+                realm,
+                &object_value,
+                &key,
+            )?;
+            if descriptor.is_undefined() {
+                continue;
+            }
+            let configurable = crate::vm::get_value_property(
+                realm,
+                &descriptor,
+                &PropKey::from("configurable"),
+            )?;
+            if crate::vm::to_boolean(&configurable) {
+                return Ok(JsValue::Bool(false));
+            }
+            if descriptor_has(realm, &descriptor, "get") || descriptor_has(realm, &descriptor, "set")
+            {
+                continue;
+            }
+            let writable = crate::vm::get_value_property(
+                realm,
+                &descriptor,
+                &PropKey::from("writable"),
+            )?;
+            if crate::vm::to_boolean(&writable) {
+                return Ok(JsValue::Bool(false));
+            }
+        }
+        return Ok(JsValue::Bool(true));
+    }
+    let data = reference.borrow();
     let frozen = !data.extensible
         && data
             .props
             .iter()
             .all(|property| !property.writable() && !property.configurable());
-    let _ = realm;
     Ok(JsValue::Bool(frozen))
 }
 
 fn seal(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
-    let object = require_object(realm, &arg(arguments, 0))?;
+    let target = arg(arguments, 0);
+    let object = require_object(realm, &target)?;
     let reference = object.to_ref();
+    if reference.borrow().is_proxy() {
+        let object_value = JsValue::Object(reference);
+        if !crate::vm::proxy::prevent_extensions_value(realm, &object_value)? {
+            return Err(realm.type_error("Cannot prevent extensions"));
+        }
+        let keys = crate::vm::proxy::own_keys_value(realm, &object_value)?;
+        for key in keys {
+            let descriptor = crate::vm::proxy::get_own_property_descriptor_value(
+                realm,
+                &object_value,
+                &key,
+            )?;
+            if descriptor.is_undefined() {
+                continue;
+            }
+            define_frozen_property(realm, &object_value, &key, &descriptor, false)?;
+        }
+        return Ok(object_value);
+    }
     let mut data = reference.borrow_mut();
     data.extensible = false;
     for property in data.props.iter_mut() {
         property.set_configurable(false);
     }
+    drop(data);
     let _ = realm;
-    Ok(JsValue::Object(object.to_ref()))
+    Ok(JsValue::Object(reference))
 }
 
 fn is_sealed(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
-    let object = require_object(realm, &arg(arguments, 0))?;
-    let data = object.to_ref();
-    let data = data.borrow();
+    let target = arg(arguments, 0);
+    let object = require_object(realm, &target)?;
+    let reference = object.to_ref();
+    if reference.borrow().is_proxy() {
+        let object_value = JsValue::Object(reference);
+        if crate::vm::proxy::is_extensible_value(realm, &object_value)? {
+            return Ok(JsValue::Bool(false));
+        }
+        let keys = crate::vm::proxy::own_keys_value(realm, &object_value)?;
+        for key in keys {
+            let descriptor = crate::vm::proxy::get_own_property_descriptor_value(
+                realm,
+                &object_value,
+                &key,
+            )?;
+            if descriptor.is_undefined() {
+                continue;
+            }
+            let configurable = crate::vm::get_value_property(
+                realm,
+                &descriptor,
+                &PropKey::from("configurable"),
+            )?;
+            if crate::vm::to_boolean(&configurable) {
+                return Ok(JsValue::Bool(false));
+            }
+        }
+        return Ok(JsValue::Bool(true));
+    }
+    let data = reference.borrow();
     let sealed = !data.extensible && data.props.iter().all(|property| !property.configurable());
-    let _ = realm;
     Ok(JsValue::Bool(sealed))
 }
 
@@ -610,17 +715,21 @@ fn prevent_extensions(
     _this: &JsValue,
     arguments: &[JsValue],
 ) -> JsResult<JsValue> {
-    let object = require_object(realm, &arg(arguments, 0))?;
-    object.to_ref().borrow_mut().extensible = false;
-    let _ = realm;
-    Ok(JsValue::Object(object.to_ref()))
+    let target = arg(arguments, 0);
+    let object = require_object(realm, &target)?;
+    let object = JsValue::Object(object.to_ref());
+    if !crate::vm::proxy::prevent_extensions_value(realm, &object)? {
+        return Err(realm.type_error("Cannot prevent extensions"));
+    }
+    Ok(target)
 }
 
 fn is_extensible(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
     let object = require_object(realm, &arg(arguments, 0))?;
-    let extensible = object.to_ref().borrow().extensible;
-    let _ = realm;
-    Ok(JsValue::Bool(extensible))
+    let object = JsValue::Object(object.to_ref());
+    Ok(JsValue::Bool(crate::vm::proxy::is_extensible_value(
+        realm, &object,
+    )?))
 }
 
 fn is(_realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
@@ -647,6 +756,9 @@ fn from_entries(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> Js
 
 fn has_own(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
     let object = require_object(realm, &arg(arguments, 0))?;
+    let object = JsValue::Object(object.to_ref());
     let key = crate::vm::to_property_key(realm, arg(arguments, 1))?;
-    Ok(JsValue::Bool(object.to_ref().borrow().has_own(&key)))
+    Ok(JsValue::Bool(crate::vm::proxy::has_own_value(
+        realm, &object, &key,
+    )?))
 }

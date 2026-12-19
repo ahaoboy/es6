@@ -4,6 +4,7 @@
 
 use crate::gc::GcRefCell;
 mod array;
+mod bigint;
 mod boolean;
 mod buffer;
 #[cfg(feature = "console")]
@@ -20,8 +21,10 @@ mod map;
 mod math;
 mod message;
 mod number;
-mod object;
+pub(crate) mod object;
 mod promise;
+mod proxy;
+mod reflect;
 mod regexp;
 mod set;
 mod string;
@@ -43,6 +46,7 @@ pub fn install(realm: &mut Realm) {
     buffer::install(realm);
     string::install(realm);
     number::install(realm);
+    bigint::install(realm);
     boolean::install(realm);
     error::install(realm);
     math::install(realm);
@@ -51,6 +55,8 @@ pub fn install(realm: &mut Realm) {
     map::install(realm);
     set::install(realm);
     symbol::install(realm);
+    proxy::install(realm);
+    reflect::install(realm);
     promise::install(realm);
     date::install(realm);
     #[cfg(feature = "intl")]
@@ -357,6 +363,7 @@ pub(crate) fn object_kind_name(object: &ObjectData) -> &'static str {
         ObjectKind::BoxedString(_) => "String",
         ObjectKind::BoxedNumber(_) => "Number",
         ObjectKind::BoxedBool(_) => "Boolean",
+        ObjectKind::BoxedBigInt(_) => "BigInt",
         ObjectKind::Date(_) => "Date",
         #[cfg(feature = "intl")]
         ObjectKind::IntlDateTimeFormat(_) => "Intl.DateTimeFormat",
@@ -369,6 +376,11 @@ pub(crate) fn object_kind_name(object: &ObjectData) -> &'static str {
         ObjectKind::ArrayBuffer(_) => "ArrayBuffer",
         ObjectKind::DataView(_) => "DataView",
         ObjectKind::TypedArray(data) => data.kind.name(),
+        ObjectKind::Proxy(data) => data
+            .target
+            .as_ref()
+            .map(|target| object_kind_name(&target.borrow()))
+            .unwrap_or("Object"),
         ObjectKind::Error => "Error",
         ObjectKind::Iterator { .. } => "Iterator",
         ObjectKind::ArrayIterator { .. } => "Array Iterator",

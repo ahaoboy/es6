@@ -10,12 +10,12 @@ use crate::convert::{FromJs, IntoJs};
 use crate::runtime::{Context, Error, Result};
 use crate::value::JsValue;
 
-fn map_js_error(realm: &crate::runtime::Realm, value: JsValue) -> Error {
+pub(crate) fn map_js_error(realm: &crate::runtime::Realm, value: JsValue) -> Error {
     let message = crate::vm::display_error(realm, value.clone());
     Error::from_value(value, message)
 }
 
-fn error_to_js(error: Error) -> JsValue {
+pub(crate) fn error_to_js(error: Error) -> JsValue {
     let value = error.value().clone();
     if value.is_undefined() {
         JsValue::string(error.to_string())

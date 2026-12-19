@@ -381,6 +381,13 @@ impl Compiler<'_> {
                 let index = self.number_constant(value);
                 self.emit(Op::PushConst(index));
             }
+            Literal::BigInt(value) => {
+                let text = self.text(value);
+                let bigint = crate::bigint::BigInt::from_literal(text)
+                    .expect("BigInt literal validated by lexer");
+                let index = self.add_constant(Constant::BigInt(bigint));
+                self.emit(Op::PushConst(index));
+            }
             Literal::String(value) => {
                 let index = self.add_constant(Constant::String(crate::string::JsString::from(
                     self.text(value),

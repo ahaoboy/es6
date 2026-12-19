@@ -39,8 +39,11 @@ pub const GIT_COMMIT_HASH: &str = git_version::git_version!(
 pub const VERSION_STRING: &str = const_str::concat!(VERSION, " ", GIT_COMMIT_HASH);
 
 mod api;
+mod bigint_api;
 pub mod ast;
+pub mod bigint;
 pub mod builtins;
+mod buffer_api;
 pub mod bytecode;
 mod coerce;
 pub mod compiler;
@@ -54,12 +57,20 @@ mod modules;
 pub mod object;
 pub mod parser;
 pub mod promise;
+mod proxy_api;
 pub mod runtime;
 mod string;
+mod symbol_api;
 pub mod value;
 pub mod vm;
 
 pub use api::{Array, Ctx, Function, Object, Value};
+pub use bigint_api::BigInt;
+pub use buffer_api::{
+    ArrayBuffer, ArrayBufferSource, AsSliceError, TypedArray, TypedArrayItem, U8Clamped,
+};
+pub use proxy_api::{Proxy, ProxyHandler, ProxyProperty, ProxyReceiver, ProxyTarget};
+pub use symbol_api::{Atom, Symbol};
 #[cfg(feature = "serde")]
 pub use convert::from_js_value;
 pub use convert::{Coerced, FromAtom, FromIteratorJs, FromJs, IntoAtom, IntoJs, IteratorJs, List};

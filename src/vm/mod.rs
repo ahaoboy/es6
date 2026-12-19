@@ -13,6 +13,7 @@ pub(crate) mod generator;
 mod iter;
 mod ops;
 mod property;
+pub(crate) mod proxy;
 
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -24,16 +25,18 @@ use crate::runtime::Realm;
 use crate::value::{EnvRef, JsResult, JsValue};
 
 pub use call::{call_value, construct_value};
+pub(crate) use call::get_property_receiver;
 pub use error::{display_error, range_error, type_error};
 pub(crate) use frame::Frame;
 pub(crate) use frame::{RunOutcome, Step};
+pub(crate) use iter::array_iterator_step;
 pub use iter::iterable_items;
 pub use property::{get_value_property, set_value_property};
 
 pub use crate::coerce::{
-    add_values, format_number, loose_equals, same_value, same_value_zero, strict_equals,
-    to_boolean, to_int32, to_number, to_numeric, to_primitive, to_property_key, to_string,
-    to_uint32,
+    NumericOp, add_values, format_number, loose_equals, numeric_binary, same_value,
+    same_value_zero, strict_equals, to_bigint_conversion, to_boolean, to_int32, to_number,
+    to_numeric, to_numeric_value, to_primitive, to_property_key, to_string, to_uint32,
 };
 
 /// Operand stack. Pooled frames retain the allocation, so the hot `push`

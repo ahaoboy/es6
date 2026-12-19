@@ -39,11 +39,24 @@ pub(crate) fn call_value_owned(
     // selected path. The common bytecode call therefore does not clone the
     // `JsFunction` handle at all.
     let (definition, parent_env, lexical_this) = {
-        let data = match &callee {
-            JsValue::Object(object) => object.get_unchecked(),
-            _ => return Err(realm.type_error("Value is not a function")),
+        let JsValue::Object(callee_object) = &callee else {
+            return Err(realm.type_error("Value is not a function"));
         };
+        let data = callee_object.get_unchecked();
         let ObjectKind::Function(function) = &data.kind else {
+            if matches!(data.kind, ObjectKind::Proxy(_)) {
+                match super::proxy::proxy_state(callee_object) {
+                    super::proxy::ProxyState::Active(..) => {
+                        return super::proxy::proxy_apply(realm, callee_object, this, &arguments);
+                    }
+                    super::proxy::ProxyState::Revoked => {
+                        return Err(realm.type_error(
+                            "Cannot perform 'apply' on a proxy that has been revoked",
+                        ));
+                    }
+                    super::proxy::ProxyState::NotProxy => {}
+                }
+            }
             return Err(realm.type_error("Value is not a function"));
         };
         if let Some(bound) = &function.bound {
@@ -173,6 +186,21 @@ pub fn construct_value(
         .as_object()
         .and_then(|object| object.to_ref().borrow().function())
     else {
+        if let JsValue::Object(object) = &callee
+            && object.get_unchecked().is_proxy()
+        {
+            match super::proxy::proxy_state(object) {
+                super::proxy::ProxyState::Active(..) => {
+                    return super::proxy::proxy_construct(realm, object, arguments);
+                }
+                super::proxy::ProxyState::Revoked => {
+                    return Err(realm.type_error(
+                        "Cannot perform 'construct' on a proxy that has been revoked",
+                    ));
+                }
+                super::proxy::ProxyState::NotProxy => {}
+            }
+        }
         return Err(realm.type_error("Value is not a constructor"));
     };
     if let Some(bound) = &function.bound {
@@ -303,14 +331,45 @@ pub(crate) fn get_property_receiver(
     receiver: &JsValue,
 ) -> JsResult<JsValue> {
     if let JsValue::Object(object) = value {
-        let resolved = object.borrow().resolve_property(key);
+        if object.get_unchecked().is_proxy() {
+            return super::proxy::proxy_get(realm, object, key, receiver);
+        }
+        if matches!(key, PropKey::Str(name) if name.as_ref() == "prototype") {
+            let lazy = {
+                let data = object.borrow();
+                match &data.kind {
+                    ObjectKind::Function(function)
+                        if function.is_constructable()
+                            && function.prototype.borrow().is_none() =>
+                    {
+                        Some(function.clone())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(function) = lazy {
+                realm.function_prototype(object, &function);
+            }
+        }
+        let (resolved, prototype) = {
+            let data = object.borrow();
+            (data.resolve_own_property(key), data.prototype.clone())
+        };
         match resolved {
             crate::object::ResolvedProperty::Data { value, .. } => Ok(value),
             crate::object::ResolvedProperty::Accessor {
                 get: Some(getter), ..
             } => call_value(realm, getter, receiver.clone(), &[]),
             crate::object::ResolvedProperty::Accessor { get: None, .. } => Ok(JsValue::Undefined),
-            crate::object::ResolvedProperty::Missing => Ok(JsValue::Undefined),
+            crate::object::ResolvedProperty::Missing => match prototype {
+                Some(prototype) => get_property_receiver(
+                    realm,
+                    &JsValue::Object(prototype),
+                    key,
+                    receiver,
+                ),
+                None => Ok(JsValue::Undefined),
+            },
         }
     } else {
         super::property::get_value_property(realm, value, key)

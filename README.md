@@ -149,6 +149,24 @@ let js_add: Function = ctx.eval("(a, b) => a + b")?;
 let result: i32 = js_add.call((2, 3))?;
 ```
 
+The engine also exposes rquickjs-style handles for `BigInt`, `Symbol`/`Atom`,
+`Proxy`, `ArrayBuffer` and `TypedArray`:
+
+- BigInt literals (`123n`), arithmetic, bitwise and comparison operators,
+  `BigInt.asIntN`/`asUintN` and arbitrary-precision values; Rust uses
+  `BigInt::from_i64`/`from_u64` and `to_i64`.
+- Full symbol primitives, `Symbol.for`/`keyFor`, well-known symbols and
+  symbol-keyed properties; `Symbol::new`, `with_description`, `new_global`
+  and `description` mirror rquickjs.
+- `new Proxy(target, handler)` with `Proxy.revocable`, all ECMAScript traps
+  (including callable/constructable proxies), and the `ProxyHandler` builder
+  for Rust get/set/has/delete/apply/construct traps. `Reflect` is provided
+  as well.
+- `ArrayBuffer` (including `slice`, `transfer`, detach and external/immutable
+  backing sources), `DataView`, nine numeric typed arrays plus
+  `BigInt64Array`/`BigUint64Array`, and `TypedArray<T>`/`U8Clamped` Rust
+  wrappers with `as_slice`, `as_bytes` and `ArrayBuffer` conversion.
+
 Schema-based serde conversion is enabled by default through the `serde`
 feature, exposing `Object::get_serde`, `Value::as_serde` and
 `es6::from_js_value`. Build with `--no-default-features` to omit the serde

@@ -177,6 +177,7 @@ pub struct Realm {
     pub map_proto: ObjRef,
     pub set_proto: ObjRef,
     pub symbol_proto: ObjRef,
+    pub bigint_proto: ObjRef,
     pub promise_proto: ObjRef,
     pub array_buffer_proto: ObjRef,
     pub data_view_proto: ObjRef,
@@ -188,7 +189,7 @@ pub struct Realm {
     /// Shared initial shape for function objects (`length`, `name`).
     function_shape: Rc<crate::object::Shape>,
     pub symbol_counter: u32,
-    pub symbols: Vec<crate::string::JsString>,
+    pub symbols: Vec<Option<crate::string::JsString>>,
     pub symbol_registry: std::collections::HashMap<String, u32>,
     pub well_known_symbols: std::collections::HashMap<&'static str, u32>,
     /// FIFO of promise/await jobs. QuickJS keeps the same list in
@@ -250,6 +251,7 @@ impl Realm {
         let map_proto = allocate(ObjectData::ordinary(Some(object_proto.clone())));
         let set_proto = allocate(ObjectData::ordinary(Some(object_proto.clone())));
         let symbol_proto = allocate(ObjectData::ordinary(Some(object_proto.clone())));
+        let bigint_proto = allocate(ObjectData::ordinary(Some(object_proto.clone())));
         let promise_proto = allocate(ObjectData::ordinary(Some(object_proto.clone())));
         let array_buffer_proto = allocate(ObjectData::ordinary(Some(object_proto.clone())));
         let data_view_proto = allocate(ObjectData::ordinary(Some(object_proto.clone())));
@@ -266,6 +268,8 @@ impl Realm {
             crate::object::TypedArrayKind::Int32,
             crate::object::TypedArrayKind::Float32,
             crate::object::TypedArrayKind::Float64,
+            crate::object::TypedArrayKind::BigInt64,
+            crate::object::TypedArrayKind::BigUint64,
         ]
         .into_iter()
         .map(|kind| {
@@ -300,6 +304,7 @@ impl Realm {
             map_proto,
             set_proto,
             symbol_proto,
+            bigint_proto,
             promise_proto,
             array_buffer_proto,
             data_view_proto,
@@ -309,7 +314,9 @@ impl Realm {
             typed_array_protos,
             function_shape: crate::object::function_shape(),
             symbol_counter: 1,
-            symbols: Vec::new(),
+            // Index 0 is unused so symbol ids address their descriptions
+            // directly (`symbol_counter` starts at 1).
+            symbols: vec![None],
             symbol_registry: std::collections::HashMap::new(),
             well_known_symbols: std::collections::HashMap::new(),
             jobs: VecDeque::new(),
@@ -337,6 +344,10 @@ impl Realm {
         allocate(ObjectData::ordinary(Some(self.object_proto.clone())))
     }
 
+    pub fn proxy(&self, target: ObjRef, handler: ObjRef) -> ObjRef {
+        allocate(ObjectData::proxy(target, handler))
+    }
+
     pub fn array(&self, items: Vec<JsValue>) -> ObjRef {
         allocate(ObjectData::array(Some(self.array_proto.clone()), items))
     }
@@ -359,6 +370,13 @@ impl Realm {
         allocate(ObjectData::boxed_bool(
             value,
             Some(self.boolean_proto.clone()),
+        ))
+    }
+
+    pub fn boxed_bigint(&self, value: crate::bigint::BigInt) -> ObjRef {
+        allocate(ObjectData::boxed_bigint(
+            value,
+            Some(self.bigint_proto.clone()),
         ))
     }
 
@@ -396,6 +414,22 @@ impl Realm {
             Rc::new(RefCell::new(bytes)),
             Some(self.array_buffer_proto.clone()),
         ))
+    }
+
+    pub fn array_buffer_custom(
+        &self,
+        bytes: Vec<u8>,
+        owner: Option<Rc<dyn std::any::Any>>,
+        immutable: bool,
+        external: bool,
+    ) -> ObjRef {
+        let object = self.array_buffer_from(bytes);
+        if let ObjectKind::ArrayBuffer(buffer) = &mut object.borrow_mut().kind {
+            buffer.owner = owner;
+            buffer.immutable = immutable;
+            buffer.external = external;
+        }
+        object
     }
 
     pub fn data_view(
@@ -699,12 +733,16 @@ impl Realm {
         self.error_object("URIError", &message.into())
     }
 
-    pub fn next_symbol(&mut self, description: &str) -> u32 {
+    pub fn next_symbol_with(&mut self, description: Option<&str>) -> u32 {
         let value = self.symbol_counter;
         self.symbol_counter += 1;
         self.symbols
-            .push(crate::string::JsString::from(description));
+            .push(description.map(crate::string::JsString::from));
         value
+    }
+
+    pub fn next_symbol(&mut self, description: &str) -> u32 {
+        self.next_symbol_with(Some(description))
     }
 
     pub fn symbol(&mut self, description: &str) -> JsValue {
@@ -712,11 +750,20 @@ impl Realm {
         JsValue::Symbol(id)
     }
 
+    pub fn symbol_without_description(&mut self) -> JsValue {
+        let id = self.next_symbol_with(None);
+        JsValue::Symbol(id)
+    }
+
     pub fn symbol_description(&self, id: u32) -> crate::string::JsString {
         self.symbols
             .get(id as usize)
-            .cloned()
+            .and_then(Clone::clone)
             .unwrap_or_else(|| crate::string::JsString::from(""))
+    }
+
+    pub fn symbol_description_opt(&self, id: u32) -> Option<crate::string::JsString> {
+        self.symbols.get(id as usize).and_then(Clone::clone)
     }
 
     pub fn well_known_symbol(&mut self, name: &'static str) -> u32 {
@@ -852,21 +899,23 @@ fn iterator_next(realm: &mut Realm, this: &JsValue, _arguments: &[JsValue]) -> J
                 let array = array.clone();
                 let current = *index;
                 let entries = *entries;
-                let length = array.borrow().array_len().unwrap_or(0);
-                if current >= length {
-                    (JsValue::Undefined, true)
-                } else {
-                    let value = array
-                        .borrow()
-                        .get_index_value(current as i32)
-                        .unwrap_or(JsValue::Undefined);
-                    *index += 1;
-                    if entries {
-                        let entry = realm.array(vec![JsValue::number(current as f64), value]);
-                        (JsValue::Object(entry), false)
-                    } else {
-                        (value, false)
+                match crate::vm::array_iterator_step(
+                    realm,
+                    &array,
+                    current,
+                    entries,
+                    index,
+                )? {
+                    Some(value) => {
+                        if entries {
+                            let entry =
+                                realm.array(vec![JsValue::number(current as f64), value]);
+                            (JsValue::Object(entry), false)
+                        } else {
+                            (value, false)
+                        }
                     }
+                    None => (JsValue::Undefined, true),
                 }
             }
             ObjectKind::StringIterator { text, index } => {
@@ -1052,6 +1101,7 @@ impl Context {
             }
         })?;
         let mut realm = self.realm.borrow_mut();
+        let _active = ActiveRealmGuard::enter(&mut realm);
         let global = realm.global.clone();
         let value = crate::vm::execute_script(&mut realm, definition, JsValue::Object(global))
             .map_err(|value| {

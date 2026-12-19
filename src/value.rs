@@ -117,6 +117,7 @@ pub enum JsValue {
     Float(f64),
     String(JsString),
     Symbol(u32),
+    BigInt(crate::bigint::BigInt),
     Object(ObjRef),
 }
 
@@ -134,6 +135,7 @@ impl Clone for JsValue {
             Self::Float(value) => Self::Float(*value),
             Self::String(value) => Self::String(value.clone()),
             Self::Symbol(value) => Self::Symbol(*value),
+            Self::BigInt(value) => Self::BigInt(value.clone()),
             Self::Object(value) => Self::Object(value.clone()),
         }
     }
@@ -149,6 +151,7 @@ impl fmt::Debug for JsValue {
             Self::Float(v) => write!(f, "{v}"),
             Self::String(v) => write!(f, "\"{v}\""),
             Self::Symbol(v) => write!(f, "Symbol({v})"),
+            Self::BigInt(v) => write!(f, "{v:?}"),
             Self::Object(_) => write!(f, "[object]"),
         }
     }
@@ -181,6 +184,17 @@ impl JsValue {
 
     pub fn is_symbol(&self) -> bool {
         matches!(self, Self::Symbol(_))
+    }
+
+    pub fn is_bigint(&self) -> bool {
+        matches!(self, Self::BigInt(_))
+    }
+
+    pub fn as_bigint(&self) -> Option<&crate::bigint::BigInt> {
+        match self {
+            Self::BigInt(value) => Some(value),
+            _ => None,
+        }
     }
 
     pub fn is_object(&self) -> bool {
@@ -228,6 +242,7 @@ impl JsValue {
             Self::Int(_) | Self::Float(_) => "number",
             Self::String(_) => "string",
             Self::Symbol(_) => "symbol",
+            Self::BigInt(_) => "bigint",
             Self::Object(obj) => {
                 if obj.borrow().is_function() {
                     "function"

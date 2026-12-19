@@ -9,6 +9,7 @@ pub enum Constant {
     /// running the float classification in the hot path.
     Int(i32),
     Number(f64),
+    BigInt(crate::bigint::BigInt),
     String(JsString),
     Function(Rc<FunctionDef>),
     Class(Rc<ClassDef>),

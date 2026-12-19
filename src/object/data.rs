@@ -44,6 +44,13 @@ pub type ByteBuffer = Rc<RefCell<Vec<u8>>>;
 #[derive(Clone)]
 pub struct ArrayBufferData {
     pub bytes: ByteBuffer,
+    pub detached: bool,
+    pub immutable: bool,
+    /// External backing sources are fixed-size and cannot be resized by
+    /// `ArrayBuffer.prototype.transfer`.
+    pub external: bool,
+    /// Keeps the original external source alive until the buffer is freed.
+    pub owner: Option<Rc<dyn std::any::Any>>,
 }
 
 #[derive(Clone)]
@@ -65,6 +72,8 @@ pub enum TypedArrayKind {
     Int32,
     Float32,
     Float64,
+    BigInt64,
+    BigUint64,
 }
 
 impl TypedArrayKind {
@@ -79,6 +88,8 @@ impl TypedArrayKind {
             Self::Int32 => "Int32Array",
             Self::Float32 => "Float32Array",
             Self::Float64 => "Float64Array",
+            Self::BigInt64 => "BigInt64Array",
+            Self::BigUint64 => "BigUint64Array",
         }
     }
 
@@ -87,8 +98,24 @@ impl TypedArrayKind {
             Self::Uint8 | Self::Uint8Clamped | Self::Int8 => 1,
             Self::Uint16 | Self::Int16 => 2,
             Self::Uint32 | Self::Int32 | Self::Float32 => 4,
-            Self::Float64 => 8,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
         }
+    }
+}
+
+/// Proxy exotic object payload: target and handler become `None` when revoked.
+#[derive(Clone)]
+pub struct ProxyData {
+    pub target: Option<ObjRef>,
+    pub handler: Option<ObjRef>,
+    /// Whether the target was callable at creation time, so `typeof` keeps
+    /// reporting "function" even after revocation.
+    pub callable: bool,
+}
+
+impl ProxyData {
+    pub fn is_revoked(&self) -> bool {
+        self.target.is_none() || self.handler.is_none()
     }
 }
 
@@ -133,19 +160,54 @@ impl TypedArrayData {
             TypedArrayKind::Float64 => JsValue::number(f64::from_le_bytes([
                 slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
             ])),
+            TypedArrayKind::BigInt64 => JsValue::BigInt(crate::bigint::BigInt::from_i64(
+                i64::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6],
+                    slice[7],
+                ]),
+            )),
+            TypedArrayKind::BigUint64 => JsValue::BigInt(crate::bigint::BigInt::from_u64(
+                u64::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6],
+                    slice[7],
+                ]),
+            )),
         }
     }
 
-    pub fn set(&self, realm: &mut crate::runtime::Realm, index: usize, value: &JsValue) {
+    pub fn set(
+        &self,
+        realm: &mut crate::runtime::Realm,
+        index: usize,
+        value: &JsValue,
+    ) -> crate::value::JsResult<()> {
         if index >= self.length {
-            return;
+            return Ok(());
         }
-        let number = crate::vm::to_number(realm, value.clone()).unwrap_or(f64::NAN);
+        if let ObjectKind::ArrayBuffer(buffer) = &self.buffer.borrow().kind
+            && (buffer.detached || buffer.immutable)
+        {
+            return Ok(());
+        }
         let width = self.kind.bytes_per_element();
         let start = self.byte_offset + index * width;
+        match self.kind {
+            TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => {
+                let bigint = crate::coerce::to_bigint_conversion(realm, value.clone())?;
+                let raw = bigint.to_u64();
+                let mut bytes = self.bytes.borrow_mut();
+                let Some(slice) = bytes.get_mut(start..start + width) else {
+                    return Ok(());
+                };
+                slice.copy_from_slice(&raw.to_le_bytes());
+                return Ok(());
+            }
+            _ => {}
+        }
+        let number = crate::vm::to_number(realm, value.clone())?;
         let mut bytes = self.bytes.borrow_mut();
         let Some(slice) = bytes.get_mut(start..start + width) else {
-            return;
+            return Ok(());
         };
         match self.kind {
             TypedArrayKind::Uint8 => slice[0] = crate::vm::to_uint32(number) as u8,
@@ -171,7 +233,9 @@ impl TypedArrayData {
             }
             TypedArrayKind::Float32 => slice.copy_from_slice(&(number as f32).to_le_bytes()),
             TypedArrayKind::Float64 => slice.copy_from_slice(&number.to_le_bytes()),
+            TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => unreachable!(),
         }
+        Ok(())
     }
 
     pub fn values(&self) -> Vec<JsValue> {
@@ -459,8 +523,12 @@ impl std::hash::Hash for MapKey {
                 5u8.hash(state);
                 value.hash(state);
             }
-            JsValue::Object(value) => {
+            JsValue::BigInt(value) => {
                 6u8.hash(state);
+                value.hash(state);
+            }
+            JsValue::Object(value) => {
+                7u8.hash(state);
                 (value.as_ref() as *const GcRefCell<ObjectData> as usize).hash(state);
             }
         }
@@ -481,11 +549,13 @@ pub type SetSet = IndexSet<MapKey, FxBuildHasher>;
 #[allow(private_interfaces)]
 pub enum ObjectKind {
     Ordinary,
+    Proxy(Box<ProxyData>),
     Array(ArrayData),
     Function(FunctionRef),
     BoxedString(crate::string::JsString),
     BoxedNumber(f64),
     BoxedBool(bool),
+    BoxedBigInt(crate::bigint::BigInt),
     Date(f64),
     #[cfg(feature = "intl")]
     IntlDateTimeFormat(Box<IntlDateTimeFormatData>),
@@ -638,6 +708,17 @@ impl crate::gc::Trace for ArrayBufferData {
     crate::gc::empty_trace!();
 }
 
+impl crate::gc::Trace for ProxyData {
+    crate::gc::custom_trace!(this, mark, tracer, {
+        if let Some(target) = &this.target {
+            mark(target, tracer);
+        }
+        if let Some(handler) = &this.handler {
+            mark(handler, tracer);
+        }
+    });
+}
+
 impl crate::gc::Trace for DataViewData {
     crate::gc::custom_trace!(this, mark, tracer, {
         mark(&this.buffer, tracer);
@@ -706,6 +787,7 @@ impl crate::gc::Trace for ObjectKind {
     crate::gc::custom_trace!(this, mark, tracer, {
         match this {
             ObjectKind::Array(data) => mark(data, tracer),
+            ObjectKind::Proxy(data) => mark(data, tracer),
             ObjectKind::Function(function) => mark(&**function, tracer),
             ObjectKind::Iterator { items, .. } => {
                 for value in items {
@@ -738,6 +820,7 @@ impl crate::gc::Trace for ObjectKind {
             | ObjectKind::BoxedString(_)
             | ObjectKind::BoxedNumber(_)
             | ObjectKind::BoxedBool(_)
+            | ObjectKind::BoxedBigInt(_)
             | ObjectKind::Date(_)
             | ObjectKind::RegExp(_)
             | ObjectKind::StringIterator { .. }

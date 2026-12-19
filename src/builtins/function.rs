@@ -1,5 +1,3 @@
-use crate::gc::Gc;
-
 use super::*;
 use crate::ast::StmtKind;
 use crate::value::Env;
@@ -127,16 +125,15 @@ fn has_instance(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsR
     let JsValue::Object(prototype) = prototype else {
         return Err(realm.type_error("prototype is not an object"));
     };
-    let mut current = match arg(arguments, 0) {
-        JsValue::Object(object) => object.borrow().prototype.clone(),
-        _ => return Ok(JsValue::Bool(false)),
-    };
-    while let Some(object) = current {
-        if Gc::ptr_eq(&object, &prototype) {
-            return Ok(JsValue::Bool(true));
-        }
-        current = object.borrow().prototype.clone();
+    let value = arg(arguments, 0);
+    if !value.is_object() {
+        return Ok(JsValue::Bool(false));
     }
+    let contains = crate::vm::proxy::prototype_chain_contains(
+        realm,
+        value,
+        &prototype,
+    )?;
     let _ = constructor;
-    Ok(JsValue::Bool(false))
+    Ok(JsValue::Bool(contains))
 }

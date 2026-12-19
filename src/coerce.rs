@@ -25,7 +25,7 @@ pub fn to_boolean(value: &JsValue) -> bool {
         JsValue::Int(value) => *value != 0,
         JsValue::Float(value) => *value != 0.0 && !value.is_nan(),
         JsValue::String(value) => !value.is_empty(),
-        JsValue::Symbol(_) => true,
+        JsValue::Symbol(_) | JsValue::BigInt(_) => true,
         JsValue::Object(_) => true,
     }
 }
@@ -33,6 +33,184 @@ pub fn to_boolean(value: &JsValue) -> bool {
 /// ECMAScript `ToNumeric` for arithmetic operators: objects are first
 /// converted with `ToPrimitive` (hint number). QuickJS performs the same
 /// two-stage conversion in `JS_ToNumberHintFree`/`js_unary_arith_slow`.
+/// ECMAScript `ToNumeric` preserving BigInt values (ES2022 7.1.3).
+pub fn to_numeric_value(realm: &mut Realm, value: JsValue) -> JsResult<JsValue> {
+    match value {
+        JsValue::Int(_) | JsValue::Float(_) | JsValue::BigInt(_) => Ok(value),
+        JsValue::Object(_) => {
+            let primitive = to_primitive_hint(realm, value, Hint::Number)?;
+            match primitive {
+                JsValue::Int(_) | JsValue::Float(_) | JsValue::BigInt(_) => Ok(primitive),
+                JsValue::Symbol(_) => {
+                    Err(realm.type_error("Cannot convert a Symbol value to a number"))
+                }
+                other => Ok(JsValue::number(to_number(realm, other)?)),
+            }
+        }
+        other => {
+            let number = to_number(realm, other)?;
+            Ok(JsValue::number(number))
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NumericOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Exp,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
+}
+
+fn bigint_shift(
+    realm: &Realm,
+    value: &crate::bigint::BigInt,
+    shift: &crate::bigint::BigInt,
+    left: bool,
+) -> JsResult<crate::bigint::BigInt> {
+    if value.is_zero() {
+        return Ok(crate::bigint::BigInt::zero());
+    }
+    if shift.is_zero() {
+        return Ok(value.clone());
+    }
+    let effective_left = left != shift.is_negative();
+    let amount = shift.abs().to_usize();
+    let amount = match amount {
+        Some(amount) => amount,
+        None if effective_left => {
+            return Err(realm.range_error("BigInt is too large"));
+        }
+        None => {
+            return Ok(if value.is_negative() {
+                crate::bigint::BigInt::from_i64(-1)
+            } else {
+                crate::bigint::BigInt::zero()
+            });
+        }
+    };
+    if effective_left {
+        if amount > 16_000_000 || value.bit_len().saturating_add(amount) > 16_000_000 {
+            return Err(realm.range_error("BigInt is too large"));
+        }
+        Ok(value.shl(amount))
+    } else {
+        Ok(value.shr(amount))
+    }
+}
+
+/// Generic `ToNumeric` binary operation covering both Number and BigInt,
+/// including the spec's prohibition on mixing the two types.
+pub fn numeric_binary(
+    realm: &mut Realm,
+    left: JsValue,
+    right: JsValue,
+    op: NumericOp,
+) -> JsResult<JsValue> {
+    let left = to_numeric_value(realm, left)?;
+    let right = to_numeric_value(realm, right)?;
+    match (&left, &right) {
+        (JsValue::BigInt(a), JsValue::BigInt(b)) => {
+            let result = match op {
+                NumericOp::Add => a.add(b),
+                NumericOp::Sub => a.sub(b),
+                NumericOp::Mul => a.mul(b),
+                NumericOp::Div => a
+                    .div(b)
+                    .ok_or_else(|| realm.range_error("Division by zero"))?,
+                NumericOp::Mod => a
+                    .rem(b)
+                    .ok_or_else(|| realm.range_error("Division by zero"))?,
+                NumericOp::Exp => bigint_pow(realm, a, b)?,
+                NumericOp::BitAnd => a.bitand(b),
+                NumericOp::BitOr => a.bitor(b),
+                NumericOp::BitXor => a.bitxor(b),
+                NumericOp::Shl => bigint_shift(realm, a, b, true)?,
+                NumericOp::Shr => bigint_shift(realm, a, b, false)?,
+                NumericOp::UShr => {
+                    return Err(realm.type_error(
+                        "BigInts have no unsigned right shift, use >> instead",
+                    ));
+                }
+            };
+            Ok(JsValue::BigInt(result))
+        }
+        (JsValue::BigInt(_), _) | (_, JsValue::BigInt(_)) => Err(realm.type_error(
+            "Cannot mix BigInt and other types, use explicit conversions",
+        )),
+        _ => {
+            let a = left.as_number().unwrap_or(f64::NAN);
+            let b = right.as_number().unwrap_or(f64::NAN);
+            let value = match op {
+                NumericOp::Add => a + b,
+                NumericOp::Sub => a - b,
+                NumericOp::Mul => a * b,
+                NumericOp::Div => a / b,
+                NumericOp::Mod => a % b,
+                NumericOp::Exp => js_pow(a, b),
+                NumericOp::BitAnd => (to_int32(a) & to_int32(b)) as f64,
+                NumericOp::BitOr => (to_int32(a) | to_int32(b)) as f64,
+                NumericOp::BitXor => (to_int32(a) ^ to_int32(b)) as f64,
+                NumericOp::Shl => (to_int32(a).wrapping_shl(to_uint32(b) & 31)) as f64,
+                NumericOp::Shr => (to_int32(a).wrapping_shr(to_uint32(b) & 31)) as f64,
+                NumericOp::UShr => (to_uint32(a) >> (to_uint32(b) & 31)) as f64,
+            };
+            Ok(if matches!(
+                op,
+                NumericOp::BitAnd
+                    | NumericOp::BitOr
+                    | NumericOp::BitXor
+                    | NumericOp::Shl
+                    | NumericOp::Shr
+            ) {
+                JsValue::Int(value as i32)
+            } else {
+                JsValue::number(value)
+            })
+        }
+    }
+}
+
+/// ECMAScript BigInt exponentiation helper shared by `**` and `**=`.
+pub fn bigint_pow(
+    realm: &mut Realm,
+    base: &crate::bigint::BigInt,
+    exponent: &crate::bigint::BigInt,
+) -> JsResult<crate::bigint::BigInt> {
+    if exponent.is_negative() {
+        return Err(realm.range_error("Exponent must be non-negative"));
+    }
+    if exponent.is_zero() {
+        return Ok(crate::bigint::BigInt::one());
+    }
+    if base.is_zero() || base == &crate::bigint::BigInt::one() {
+        return Ok(base.clone());
+    }
+    if base == &crate::bigint::BigInt::from_i64(-1) {
+        return Ok(if exponent.to_usize().is_some_and(|value| value % 2 == 0) {
+            crate::bigint::BigInt::one()
+        } else {
+            crate::bigint::BigInt::from_i64(-1)
+        });
+    }
+    let Some(exp) = exponent.to_usize() else {
+        return Err(realm.range_error("BigInt is too large"));
+    };
+    if base.bit_len().saturating_mul(exp) > 16_000_000 {
+        return Err(realm.range_error("BigInt is too large"));
+    }
+    base.pow(exponent)
+        .ok_or_else(|| realm.range_error("BigInt is too large"))
+}
+
 #[inline(always)]
 pub fn to_numeric(realm: &mut Realm, value: JsValue) -> JsResult<f64> {
     if let JsValue::Int(value) = value {
@@ -41,8 +219,16 @@ pub fn to_numeric(realm: &mut Realm, value: JsValue) -> JsResult<f64> {
     if let JsValue::Float(value) = value {
         return Ok(value);
     }
+    if matches!(value, JsValue::BigInt(_)) {
+        return Err(realm.type_error("Cannot convert a BigInt value to a number"));
+    }
     let value = to_primitive_hint(realm, value, Hint::Number)?;
-    to_number(realm, value)
+    match value {
+        JsValue::Int(value) => Ok(value as f64),
+        JsValue::Float(value) => Ok(value),
+        JsValue::BigInt(_) => Err(realm.type_error("Cannot convert a BigInt value to a number")),
+        value => to_number(realm, value),
+    }
 }
 
 /// ECMAScript `ToNumber` (ES2022 7.1.4): objects go through `ToPrimitive`
@@ -68,6 +254,9 @@ pub fn to_number(realm: &mut Realm, value: JsValue) -> JsResult<f64> {
         JsValue::String(value) => string_to_number(&value),
         JsValue::Symbol(_) => {
             return Err(realm.type_error("Cannot convert a Symbol value to a number"));
+        }
+        JsValue::BigInt(_) => {
+            return Err(realm.type_error("Cannot convert a BigInt value to a number"));
         }
         JsValue::Object(_) => f64::NAN,
     })
@@ -156,6 +345,86 @@ fn is_decimal_literal(value: &str) -> bool {
     index == bytes.len()
 }
 
+/// `StringToBigInt` (ES2022 7.1.14): empty/whitespace strings are 0n, radix
+/// prefixes are accepted, and invalid syntax returns `None`.
+pub fn string_to_bigint(value: &str) -> Option<crate::bigint::BigInt> {
+    use crate::bigint::BigInt;
+    let text = trim_ecma_whitespace(value);
+    if text.is_empty() {
+        return Some(BigInt::zero());
+    }
+    let (negative, unsigned, signed) = match text.as_bytes()[0] {
+        b'+' => (false, &text[1..], true),
+        b'-' => (true, &text[1..], true),
+        _ => (false, text, false),
+    };
+    if unsigned.is_empty() {
+        return None;
+    }
+    let parse = |raw: &str, radix: u32, signed: bool| -> Option<BigInt> {
+        if raw.is_empty() || !raw.chars().all(|ch| ch.is_digit(radix)) {
+            return None;
+        }
+        let value = BigInt::parse_radix(raw, radix)?;
+        Some(if signed { value.neg() } else { value })
+    };
+    if unsigned.len() > 2 {
+        match &unsigned[..2] {
+            "0x" | "0X" => {
+                if signed {
+                    return None;
+                }
+                parse(&unsigned[2..], 16, false)
+            }
+            "0o" | "0O" => {
+                if signed {
+                    return None;
+                }
+                parse(&unsigned[2..], 8, false)
+            }
+            "0b" | "0B" => {
+                if signed {
+                    return None;
+                }
+                parse(&unsigned[2..], 2, false)
+            }
+            _ => parse(unsigned, 10, negative),
+        }
+    } else {
+        parse(unsigned, 10, negative)
+    }
+}
+
+/// ECMAScript `ToBigInt` (ES2022 7.1.13), used by BigInt typed arrays and
+/// DataView setters. Unlike the `BigInt()` constructor this rejects Numbers.
+pub fn to_bigint_conversion(
+    realm: &mut Realm,
+    value: JsValue,
+) -> JsResult<crate::bigint::BigInt> {
+    match value {
+        JsValue::BigInt(value) => Ok(value),
+        JsValue::Bool(flag) => Ok(crate::bigint::BigInt::from_u64(u64::from(flag))),
+        JsValue::String(text) => string_to_bigint(text.as_str())
+            .ok_or_else(|| realm.syntax_error("Cannot convert string to a BigInt")),
+        JsValue::Int(_) | JsValue::Float(_) => Err(realm.type_error(
+            "Cannot convert a Number value to a BigInt",
+        )),
+        JsValue::Undefined | JsValue::Null => {
+            Err(realm.type_error("Cannot convert undefined or null to a BigInt"))
+        }
+        JsValue::Symbol(_) => {
+            Err(realm.type_error("Cannot convert a Symbol value to a BigInt"))
+        }
+        JsValue::Object(object) => {
+            if let crate::object::ObjectKind::BoxedBigInt(value) = &object.borrow().kind {
+                return Ok(value.clone());
+            }
+            let primitive = to_primitive_hint(realm, JsValue::Object(object), Hint::Number)?;
+            to_bigint_conversion(realm, primitive)
+        }
+    }
+}
+
 /// ECMAScript `TrimString` whitespace set (ES2022 7.1.2 + 6.2): only
 /// WhiteSpace (0009 000B 000C 0020 00A0 FEFF) and LineTerminators
 /// (000A 000D 2028 2029) are trimmed, unlike Rust's Unicode `trim`.
@@ -193,6 +462,7 @@ pub fn to_string(realm: &mut Realm, value: JsValue) -> JsResult<String> {
                 format!("Symbol({description})")
             })
         }
+        JsValue::BigInt(value) => Ok(value.to_decimal_string()),
         JsValue::Object(object) => {
             {
                 let data = object.borrow();
@@ -218,6 +488,7 @@ pub fn to_string(realm: &mut Realm, value: JsValue) -> JsResult<String> {
                     ObjectKind::BoxedString(value) => return Ok(value.to_string()),
                     ObjectKind::BoxedNumber(value) => return Ok(format_number(*value)),
                     ObjectKind::BoxedBool(value) => return Ok(value.to_string()),
+                    ObjectKind::BoxedBigInt(value) => return Ok(value.to_decimal_string()),
                     ObjectKind::TypedArray(array) => {
                         let values = array.values();
                         drop(data);
@@ -398,6 +669,7 @@ pub fn to_property_key(realm: &mut Realm, value: JsValue) -> JsResult<PropKey> {
         JsValue::Null => Ok(PropKey::from("null")),
         JsValue::Bool(value) => Ok(PropKey::from(if value { "true" } else { "false" })),
         JsValue::Symbol(id) => Ok(PropKey::Symbol(id)),
+        JsValue::BigInt(value) => Ok(PropKey::from(value.to_decimal_string())),
         JsValue::Object(_) => Ok(PropKey::from(to_string(realm, value)?)),
     }
 }
@@ -475,6 +747,14 @@ pub fn add_values(realm: &mut Realm, left: JsValue, right: JsValue) -> JsResult<
         buffer.push_str(&right);
         return Ok(JsValue::String(crate::string::JsString::from(buffer)));
     }
+    if let (JsValue::BigInt(left), JsValue::BigInt(right)) = (&left, &right) {
+        return Ok(JsValue::BigInt(left.add(right)));
+    }
+    if matches!(left, JsValue::BigInt(_)) || matches!(right, JsValue::BigInt(_)) {
+        return Err(realm.type_error(
+            "Cannot mix BigInt and other types, use explicit conversions",
+        ));
+    }
     Ok(JsValue::number(
         to_numeric(realm, left)? + to_numeric(realm, right)?,
     ))
@@ -501,6 +781,7 @@ pub fn to_primitive_hint(realm: &mut Realm, value: JsValue, hint: Hint) -> JsRes
             ObjectKind::BoxedString(value) => return Ok(JsValue::String(value.clone())),
             ObjectKind::BoxedNumber(value) => return Ok(JsValue::number(*value)),
             ObjectKind::BoxedBool(value) => return Ok(JsValue::Bool(*value)),
+            ObjectKind::BoxedBigInt(value) => return Ok(JsValue::BigInt(value.clone())),
             // `Date[Symbol.toPrimitive]` maps default/string hints to the
             // string form, like QuickJS `js_date_toPrimitive`.
             ObjectKind::Date(value) => {
@@ -578,6 +859,7 @@ pub fn strict_equals(left: &JsValue, right: &JsValue) -> bool {
         (JsValue::Float(a), JsValue::Float(b)) => a == b,
         (JsValue::String(a), JsValue::String(b)) => a == b,
         (JsValue::Symbol(a), JsValue::Symbol(b)) => a == b,
+        (JsValue::BigInt(a), JsValue::BigInt(b)) => a == b,
         (JsValue::Object(a), JsValue::Object(b)) => Gc::ptr_eq(a, b),
         _ => false,
     }
@@ -595,6 +877,22 @@ pub fn loose_equals(realm: &mut Realm, left: &JsValue, right: &JsValue) -> JsRes
         (JsValue::String(_), JsValue::Int(_) | JsValue::Float(_)) => {
             Ok(to_number(realm, left.clone())? == to_number(realm, right.clone())?)
         }
+        (JsValue::BigInt(a), JsValue::Int(_) | JsValue::Float(_)) => {
+            let number = right.as_number().unwrap_or(f64::NAN);
+            Ok(a.cmp_f64(number) == Some(std::cmp::Ordering::Equal))
+        }
+        (JsValue::Int(_) | JsValue::Float(_), JsValue::BigInt(b)) => {
+            let number = left.as_number().unwrap_or(f64::NAN);
+            Ok(b.cmp_f64(number) == Some(std::cmp::Ordering::Equal))
+        }
+        (JsValue::BigInt(a), JsValue::String(text)) => {
+            Ok(string_to_bigint_lossy(text.as_str())
+                .is_some_and(|other| *a == other))
+        }
+        (JsValue::String(text), JsValue::BigInt(b)) => {
+            Ok(string_to_bigint_lossy(text.as_str())
+                .is_some_and(|other| *b == other))
+        }
         (JsValue::Bool(_), _) => {
             let left = JsValue::number(to_number(realm, left.clone())?);
             loose_equals(realm, &left, right)
@@ -603,16 +901,27 @@ pub fn loose_equals(realm: &mut Realm, left: &JsValue, right: &JsValue) -> JsRes
             let right = JsValue::number(to_number(realm, right.clone())?);
             loose_equals(realm, left, &right)
         }
-        (JsValue::Object(_), JsValue::Int(_) | JsValue::Float(_) | JsValue::String(_)) => {
+        (
+            JsValue::Object(_),
+            JsValue::Int(_) | JsValue::Float(_) | JsValue::String(_) | JsValue::BigInt(_),
+        ) => {
             let left = to_primitive_hint(realm, left.clone(), Hint::Default)?;
             loose_equals(realm, &left, right)
         }
-        (JsValue::Int(_) | JsValue::Float(_) | JsValue::String(_), JsValue::Object(_)) => {
+        (
+            JsValue::Int(_) | JsValue::Float(_) | JsValue::String(_) | JsValue::BigInt(_),
+            JsValue::Object(_),
+        ) => {
             let right = to_primitive_hint(realm, right.clone(), Hint::Default)?;
             loose_equals(realm, left, &right)
         }
         _ => Ok(false),
     }
+}
+
+/// StringToBigInt used by loose equality; returns `None` for invalid strings.
+fn string_to_bigint_lossy(value: &str) -> Option<crate::bigint::BigInt> {
+    string_to_bigint(value)
 }
 
 pub(crate) fn abstract_compare(
@@ -631,8 +940,8 @@ pub(crate) fn abstract_compare(
             None
         });
     }
-    let left = to_primitive_hint(realm, left.clone(), Hint::Default)?;
-    let right = to_primitive_hint(realm, right.clone(), Hint::Default)?;
+    let left = to_primitive_hint(realm, left.clone(), Hint::Number)?;
+    let right = to_primitive_hint(realm, right.clone(), Hint::Number)?;
     if let (JsValue::String(left), JsValue::String(right)) = (&left, &right) {
         return Ok(Some(match utf16_cmp(left, right) {
             std::cmp::Ordering::Less => -1,
@@ -640,16 +949,49 @@ pub(crate) fn abstract_compare(
             std::cmp::Ordering::Greater => 1,
         }));
     }
-    let left = to_number(realm, left)?;
-    let right = to_number(realm, right)?;
-    if left.is_nan() || right.is_nan() {
-        Ok(None)
-    } else if left < right {
-        Ok(Some(-1))
-    } else if left > right {
-        Ok(Some(1))
-    } else {
-        Ok(Some(0))
+    let left = to_numeric_value(realm, left)?;
+    let right = to_numeric_value(realm, right)?;
+    match (&left, &right) {
+        (JsValue::BigInt(left), JsValue::BigInt(right)) => Ok(match left.cmp(right) {
+            std::cmp::Ordering::Less => Some(-1),
+            std::cmp::Ordering::Equal => Some(0),
+            std::cmp::Ordering::Greater => Some(1),
+        }),
+        (JsValue::BigInt(bigint), number)
+            if matches!(number, JsValue::Int(_) | JsValue::Float(_)) =>
+        {
+            Ok(bigint
+                .cmp_f64(number.as_number().unwrap_or(f64::NAN))
+                .map(|ordering| match ordering {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                }))
+        }
+        (number, JsValue::BigInt(bigint))
+            if matches!(number, JsValue::Int(_) | JsValue::Float(_)) =>
+        {
+            Ok(bigint
+                .cmp_f64(number.as_number().unwrap_or(f64::NAN))
+                .map(|ordering| match ordering {
+                    std::cmp::Ordering::Less => 1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => -1,
+                }))
+        }
+        _ => {
+            let left = left.as_number().unwrap_or(f64::NAN);
+            let right = right.as_number().unwrap_or(f64::NAN);
+            if left.is_nan() || right.is_nan() {
+                Ok(None)
+            } else if left < right {
+                Ok(Some(-1))
+            } else if left > right {
+                Ok(Some(1))
+            } else {
+                Ok(Some(0))
+            }
+        }
     }
 }
 
@@ -684,14 +1026,17 @@ pub(crate) fn instance_of(
         return Err(realm.type_error("Function has non-object prototype in instanceof"));
     };
     let mut current = match value {
-        JsValue::Object(value) => value.borrow().prototype.clone(),
+        JsValue::Object(_) => {
+            crate::vm::proxy::get_prototype_of_value(realm, value)?
+        }
         _ => return Ok(false),
     };
-    while let Some(object) = current {
+    while let JsValue::Object(object) = current {
         if Gc::ptr_eq(&object, &prototype) {
             return Ok(true);
         }
-        current = object.borrow().prototype.clone();
+        current =
+            crate::vm::proxy::get_prototype_of_value(realm, &JsValue::Object(object))?;
     }
     let _ = constructor_object;
     Ok(false)

@@ -614,6 +614,15 @@ impl<'a, 'b> Parser<'a, 'b> {
                     span,
                 ))
             }
+            TokenKind::BigInt(raw) => {
+                let raw = raw.clone();
+                self.advance()?;
+                let value = self.arena.add_pooled_string(raw);
+                Ok(self.arena.push_expr(
+                    ExprKind::Literal(Literal::BigInt(value)),
+                    span,
+                ))
+            }
             TokenKind::String(string_span) => {
                 let string_span = *string_span;
                 let value = self.string_ref(string_span)?;

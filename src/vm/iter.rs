@@ -42,12 +42,10 @@ pub fn iterable_items(realm: &mut Realm, value: JsValue) -> JsResult<Vec<JsValue
             }
             drop(data);
             let iterator_key = PropKey::Symbol(realm.well_known_symbol("iterator"));
-            if object.borrow().has_property(&iterator_key) {
-                let method = super::property::get_value_property(realm, &value, &iterator_key)?;
-                if method.is_function() {
-                    let iterator = call_value(realm, method, value.clone(), &[])?;
-                    return drain_protocol_iterator(realm, &iterator);
-                }
+            let method = super::property::get_value_property(realm, &value, &iterator_key)?;
+            if method.is_function() {
+                let iterator = call_value(realm, method, value.clone(), &[])?;
+                return drain_protocol_iterator(realm, &iterator);
             }
             // Spread accepts a bare iterator too: any object with a callable
             // `next` (ES2022 13.2.8.5 IteratorToList).
@@ -140,7 +138,7 @@ pub(crate) fn advance_iterator(realm: &mut Realm, iterator: &JsValue) -> JsResul
                     let array = array.clone();
                     let current = *index;
                     let entries = *entries;
-                    Some(array_iterator_step(realm, &array, current, entries, index))
+                    Some(array_iterator_step(realm, &array, current, entries, index)?)
                 }
                 ObjectKind::StringIterator { text, index } => {
                     let units = crate::coerce::utf16_length(text);
@@ -187,29 +185,41 @@ pub(crate) fn advance_iterator(realm: &mut Realm, iterator: &JsValue) -> JsResul
 
 /// One step of the live array iterator (ES2022 23.1.5.1.1). Advances the
 /// index in place and returns the next value.
-fn array_iterator_step(
+pub(crate) fn array_iterator_step(
     realm: &mut Realm,
     array: &crate::object::ObjRef,
     current: usize,
     entries: bool,
     index: &mut usize,
-) -> Option<JsValue> {
-    let length = array.borrow().array_len().unwrap_or(0);
-    if current >= length {
-        return None;
-    }
-    let value = array
-        .borrow()
-        .get_index_value(current as i32)
-        .unwrap_or(JsValue::Undefined);
-    *index += 1;
-    if entries {
-        Some(JsValue::Object(
-            realm.array(vec![JsValue::number(current as f64), value]),
-        ))
+) -> JsResult<Option<JsValue>> {
+    let length = if let Some(length) = array.borrow().array_len() {
+        length
     } else {
-        Some(value)
+        let length = super::property::get_value_property(
+            realm,
+            &JsValue::Object(array.clone()),
+            &PropKey::from("length"),
+        )?;
+        super::to_uint32(super::to_number(realm, length)?) as usize
+    };
+    if current >= length {
+        return Ok(None);
     }
+    let value = if let Some(value) = array.borrow().get_index_value(current as i32) {
+        value
+    } else {
+        super::property::get_value_property(
+            realm,
+            &JsValue::Object(array.clone()),
+            &PropKey::Index(current),
+        )?
+    };
+    *index += 1;
+    Ok(Some(if entries {
+        JsValue::Object(realm.array(vec![JsValue::number(current as f64), value]))
+    } else {
+        value
+    }))
 }
 
 pub(crate) fn push_array_value(
@@ -231,16 +241,23 @@ pub(crate) fn push_array_value(
 pub(crate) fn copy_own_properties(
     realm: &mut Realm,
     target: &crate::object::ObjRef,
-    source: &crate::object::ObjRef,
+    source: &JsValue,
 ) -> JsResult<()> {
-    let keys = source.borrow().enumerable_keys();
+    let keys = super::proxy::enumerable_own_keys_value(realm, source)?;
     for key in keys {
-        let value = source
-            .borrow()
-            .get_property(realm, &key, &JsValue::Object(source.clone()))?;
-        target
-            .borrow_mut()
-            .define(key, crate::object::Property::data(value));
+        let descriptor =
+            super::proxy::get_own_property_descriptor_value(realm, source, &key)?;
+        if descriptor.is_undefined() {
+            continue;
+        }
+        let value = super::property::get_value_property(realm, source, &key)?;
+        super::property::set_value_property(
+            realm,
+            &JsValue::Object(target.clone()),
+            &key,
+            value,
+            true,
+        )?;
     }
     Ok(())
 }

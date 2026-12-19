@@ -142,6 +142,8 @@ pub enum TokenKind {
     /// Private class element name such as `#resolve`, including the `#`.
     PrivateIdent(Span),
     Number(f64),
+    /// BigInt literal digits (radix prefix preserved, without the trailing `n`).
+    BigInt(String),
     /// Raw string contents between the quotes (without decoding escapes).
     String(Span),
     Template(Rc<TemplateToken>),
@@ -217,6 +219,7 @@ impl Token {
                 format!("`#{}`", name.trim_start_matches("\0#"))
             }
             TokenKind::Number(value) => format!("number `{value}`"),
+            TokenKind::BigInt(value) => format!("bigint `{value}n`"),
             TokenKind::String(_) => "string literal".into(),
             TokenKind::Template(_) => "template literal".into(),
             TokenKind::Regex { .. } => "regular expression".into(),
