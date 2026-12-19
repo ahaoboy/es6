@@ -339,7 +339,8 @@ pub(crate) fn get_property_receiver(
                 let data = object.borrow();
                 match &data.kind {
                     ObjectKind::Function(function)
-                        if function.is_constructable()
+                        if data.get_own(key).is_none()
+                            && function.is_constructable()
                             && function.prototype.borrow().is_none() =>
                     {
                         Some(function.clone())

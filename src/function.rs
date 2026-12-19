@@ -1246,4 +1246,34 @@ mod tests {
             })
             .expect("with context");
     }
+
+    #[test]
+    fn assigned_function_prototype_is_not_replaced() {
+        let runtime = Runtime::new().expect("runtime");
+        runtime
+            .context()
+            .with(|ctx| -> Result<()> {
+                let ok: bool = ctx.eval(
+                    r#"
+                    Object.prototype.inheritsFrom = function(shuper) {
+                        function Inheriter() {}
+                        Inheriter.prototype = shuper.prototype;
+                        this.prototype = new Inheriter();
+                        this.superConstructor = shuper;
+                    };
+                    function Base(x) { this.x = x; }
+                    Base.prototype.hello = function() { return this.x; };
+                    function Derived(x) {
+                        Derived.superConstructor.call(this, x);
+                    }
+                    Derived.inheritsFrom(Base);
+                    const instance = new Derived(7);
+                    instance.hello() === 7;
+                    "#,
+                )?;
+                assert!(ok);
+                Ok(())
+            })
+            .expect("with context");
+    }
 }
