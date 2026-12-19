@@ -1,9 +1,12 @@
+#![allow(unsafe_code)]
+
 use std::cell::{OnceCell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::gc::{Gc, GcRefCell};
+use smallvec::{SmallVec, smallvec};
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
@@ -96,7 +99,7 @@ pub fn empty_shape() -> Rc<Shape> {
 /// Shared initial shape of every function object (`length`, `name`).
 /// Function creation skips two generic property insertions and shape
 /// transition lookups by filling these properties directly.
-fn function_shape() -> Rc<Shape> {
+pub(crate) fn function_shape() -> Rc<Shape> {
     thread_local! {
         static FUNCTION_SHAPE: Rc<Shape> = Rc::new(Shape {
             id: next_shape_id(),
@@ -296,8 +299,6 @@ pub struct PropCache {
     /// constant: repeated accesses clone the atom instead of re-parsing and
     /// re-canonicalizing the text (QuickJS interns atoms once the same way).
     pub key: Option<PropKey>,
-    /// Prepared property layout for an object-literal site.
-    pub literal: Option<LiteralTemplate>,
 }
 
 static PROTOTYPE_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -379,26 +380,59 @@ impl PropKey {
 /// ECMAScript property descriptor. QuickJS stores the same fields packed in
 /// `JSProperty` plus `JSShape` transitions; `IndexMap` keeps insertion order
 /// without unsafe shape code.
-#[derive(Clone)]
 pub struct Property {
     pub value: JsValue,
-    /// Accessors are rare, so one boxed pair keeps the common data property
-    /// compact (`JsValue` + pointer + flags = 32 bytes).
-    accessor: Option<Box<Accessor>>,
-    flags: u8,
+    /// Low four bits hold the property flags; the remaining bits are either
+    /// zero (data property) or an aligned pointer to a boxed accessor pair.
+    /// Packing both into one word keeps `Property` at 24 bytes.
+    state: usize,
 }
 
 #[derive(Clone)]
+#[repr(align(16))]
 struct Accessor {
     get: Option<JsValue>,
     set: Option<JsValue>,
 }
 
-const WRITABLE: u8 = 1;
-const ENUMERABLE: u8 = 2;
-const CONFIGURABLE: u8 = 4;
+const WRITABLE: usize = 1;
+const ENUMERABLE: usize = 2;
+const CONFIGURABLE: usize = 4;
+const FLAGS_MASK: usize = 15;
 
 impl Property {
+    #[inline(always)]
+    fn accessor_ref(&self) -> Option<&Accessor> {
+        let ptr = self.state & !FLAGS_MASK;
+        if ptr == 0 {
+            None
+        } else {
+            // SAFETY: the pointer came from `Box::into_raw` and is owned by
+            // this property until `Drop` reconstructs the box.
+            Some(unsafe { &*(ptr as *const Accessor) })
+        }
+    }
+
+    #[inline(always)]
+    fn accessor_mut(&mut self) -> Option<&mut Accessor> {
+        let ptr = self.state & !FLAGS_MASK;
+        if ptr == 0 {
+            None
+        } else {
+            // SAFETY: `&mut self` guarantees exclusive access to the owned
+            // accessor box.
+            Some(unsafe { &mut *(ptr as *mut Accessor) })
+        }
+    }
+
+    #[inline(always)]
+    fn store_accessor(&mut self, get: Option<JsValue>, set: Option<JsValue>) {
+        debug_assert_eq!(self.state & !FLAGS_MASK, 0);
+        let ptr = Box::into_raw(Box::new(Accessor { get, set })) as usize;
+        debug_assert_eq!(ptr & FLAGS_MASK, 0);
+        self.state |= ptr;
+    }
+
     pub fn new(
         value: JsValue,
         get: Option<JsValue>,
@@ -407,26 +441,21 @@ impl Property {
         enumerable: bool,
         configurable: bool,
     ) -> Self {
-        let accessor = if get.is_some() || set.is_some() {
-            Some(Box::new(Accessor { get, set }))
-        } else {
-            None
-        };
-        let mut flags = 0;
+        let mut state = 0;
         if writable {
-            flags |= WRITABLE;
+            state |= WRITABLE;
         }
         if enumerable {
-            flags |= ENUMERABLE;
+            state |= ENUMERABLE;
         }
         if configurable {
-            flags |= CONFIGURABLE;
+            state |= CONFIGURABLE;
         }
-        Self {
-            value,
-            accessor,
-            flags,
+        let mut property = Self { value, state };
+        if get.is_some() || set.is_some() {
+            property.store_accessor(get, set);
         }
+        property
     }
 
     pub fn data(value: JsValue) -> Self {
@@ -442,23 +471,37 @@ impl Property {
     }
 
     pub fn accessor(get: Option<JsValue>, set: Option<JsValue>) -> Self {
-        Self {
+        let mut property = Self {
             value: JsValue::Undefined,
-            accessor: Some(Box::new(Accessor { get, set })),
-            flags: ENUMERABLE | CONFIGURABLE,
+            state: ENUMERABLE | CONFIGURABLE,
+        };
+        if get.is_some() || set.is_some() {
+            property.store_accessor(get, set);
+        }
+        property
+    }
+
+    /// Clone a data-property descriptor with a new value. Object-literal
+    /// templates only contain data properties, so no accessor allocation is
+    /// cloned on the hot path.
+    #[inline(always)]
+    pub(crate) fn with_data_value(&self, value: JsValue) -> Self {
+        debug_assert_eq!(self.state & !FLAGS_MASK, 0);
+        Self {
+            value,
+            state: self.state & FLAGS_MASK,
         }
     }
 
     #[inline(always)]
     pub fn is_accessor(&self) -> bool {
-        self.accessor
-            .as_ref()
+        self.accessor_ref()
             .is_some_and(|accessor| accessor.get.is_some() || accessor.set.is_some())
     }
 
     #[inline(always)]
     pub fn getter(&self) -> Option<&JsValue> {
-        self.accessor.as_ref().and_then(|accessor| accessor.get.as_ref())
+        self.accessor_ref().and_then(|accessor| accessor.get.as_ref())
     }
 
     #[inline(always)]
@@ -468,7 +511,7 @@ impl Property {
 
     #[inline(always)]
     pub fn setter(&self) -> Option<&JsValue> {
-        self.accessor.as_ref().and_then(|accessor| accessor.set.as_ref())
+        self.accessor_ref().and_then(|accessor| accessor.set.as_ref())
     }
 
     #[inline(always)]
@@ -478,73 +521,112 @@ impl Property {
 
     #[inline(always)]
     pub fn writable(&self) -> bool {
-        self.flags & WRITABLE != 0
+        self.state & WRITABLE != 0
     }
 
     #[inline(always)]
     pub fn enumerable(&self) -> bool {
-        self.flags & ENUMERABLE != 0
+        self.state & ENUMERABLE != 0
     }
 
     #[inline(always)]
     pub fn configurable(&self) -> bool {
-        self.flags & CONFIGURABLE != 0
+        self.state & CONFIGURABLE != 0
     }
 
     #[inline]
     pub fn set_writable(&mut self, value: bool) {
         if value {
-            self.flags |= WRITABLE;
+            self.state |= WRITABLE;
         } else {
-            self.flags &= !WRITABLE;
+            self.state &= !WRITABLE;
         }
     }
 
     #[inline]
     pub fn set_enumerable(&mut self, value: bool) {
         if value {
-            self.flags |= ENUMERABLE;
+            self.state |= ENUMERABLE;
         } else {
-            self.flags &= !ENUMERABLE;
+            self.state &= !ENUMERABLE;
         }
     }
 
     #[inline]
     pub fn set_configurable(&mut self, value: bool) {
         if value {
-            self.flags |= CONFIGURABLE;
+            self.state |= CONFIGURABLE;
         } else {
-            self.flags &= !CONFIGURABLE;
+            self.state &= !CONFIGURABLE;
         }
     }
 
     #[inline]
     pub fn set_getter(&mut self, get: Option<JsValue>) {
-        match &mut self.accessor {
+        match self.accessor_mut() {
             Some(accessor) => accessor.get = get,
-            None => {
-                self.accessor = Some(Box::new(Accessor { get, set: None }));
-            }
+            None if get.is_some() => self.store_accessor(get, None),
+            None => {}
         }
     }
 
     #[inline]
     pub fn set_setter(&mut self, set: Option<JsValue>) {
-        match &mut self.accessor {
+        match self.accessor_mut() {
             Some(accessor) => accessor.set = set,
-            None => {
-                self.accessor = Some(Box::new(Accessor { get: None, set }));
-            }
+            None if set.is_some() => self.store_accessor(None, set),
+            None => {}
         }
+    }
+}
+
+impl Clone for Property {
+    fn clone(&self) -> Self {
+        let state = match self.accessor_ref() {
+            Some(accessor) => {
+                let ptr = Box::into_raw(Box::new(accessor.clone())) as usize;
+                debug_assert_eq!(ptr & FLAGS_MASK, 0);
+                (self.state & FLAGS_MASK) | ptr
+            }
+            None => self.state & FLAGS_MASK,
+        };
+        Self {
+            value: self.value.clone(),
+            state,
+        }
+    }
+}
+
+impl Drop for Property {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let ptr = self.state & !FLAGS_MASK;
+        if ptr != 0 {
+            drop_accessor(ptr as *mut Accessor);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_accessor(ptr: *mut Accessor) {
+    // SAFETY: reconstructs the box allocated by `store_accessor`.
+    unsafe {
+        drop(Box::from_raw(ptr));
     }
 }
 
 /// Object representation corresponding to QuickJS `JSObject` (quickjs.c:1125
 /// area): a shared shape, a slot-aligned property vector, prototype and an
 /// optional exotic payload.
+/// Small property storage: object literals and function objects almost
+/// always have a handful of properties, so keeping them inline avoids a
+/// separate heap allocation per object.
+pub type PropertyList = SmallVec<[Property; 3]>;
+
 pub struct ObjectData {
     pub shape: Rc<Shape>,
-    pub props: Vec<Property>,
+    pub props: PropertyList,
     pub prototype: Option<ObjRef>,
     pub kind: ObjectKind,
     pub extensible: bool,
@@ -591,7 +673,7 @@ impl ObjectData {
     pub fn ordinary_with_capacity(prototype: Option<ObjRef>, capacity: usize) -> Self {
         Self {
             shape: empty_shape(),
-            props: Vec::with_capacity(capacity),
+            props: PropertyList::with_capacity(capacity),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Ordinary,
@@ -610,7 +692,7 @@ impl ObjectData {
     pub fn array_slots(prototype: Option<ObjRef>, items: Vec<Option<JsValue>>) -> Self {
         let length = items.len();
         Self {
-            props: Vec::new(),
+            props: PropertyList::new(),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Array(ArrayData { items, length }),
@@ -625,7 +707,7 @@ impl ObjectData {
     pub fn from_literal(
         prototype: Option<ObjRef>,
         shape: Rc<Shape>,
-        props: Vec<Property>,
+        props: PropertyList,
     ) -> Self {
         Self {
             shape,
@@ -642,7 +724,15 @@ impl ObjectData {
         Self::array(None, items)
     }
 
-    pub fn new_function(function: Rc<JsFunction>, prototype: Option<ObjRef>) -> Self {
+    pub fn new_function(function: FunctionRef, prototype: Option<ObjRef>) -> Self {
+        Self::new_function_with_shape(function, prototype, function_shape())
+    }
+
+    pub fn new_function_with_shape(
+        function: FunctionRef,
+        prototype: Option<ObjRef>,
+        shape: Rc<Shape>,
+    ) -> Self {
         let length = Property::new(
             JsValue::number(function.length as f64),
             None,
@@ -663,19 +753,19 @@ impl ObjectData {
             true,
         );
         Self {
-            props: vec![length, name],
+            props: smallvec![length, name],
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Function(function),
             extensible: true,
-            shape: function_shape(),
+            shape,
             is_prototype: false,
         }
     }
 
     pub fn boxed_string(value: JsString, prototype: Option<ObjRef>) -> Self {
         Self {
-            props: Vec::new(),
+            props: PropertyList::new(),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::BoxedString(value),
@@ -687,7 +777,7 @@ impl ObjectData {
 
     pub fn boxed_number(value: f64, prototype: Option<ObjRef>) -> Self {
         Self {
-            props: Vec::new(),
+            props: PropertyList::new(),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::BoxedNumber(value),
@@ -699,7 +789,7 @@ impl ObjectData {
 
     pub fn boxed_bool(value: bool, prototype: Option<ObjRef>) -> Self {
         Self {
-            props: Vec::new(),
+            props: PropertyList::new(),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::BoxedBool(value),
@@ -711,7 +801,7 @@ impl ObjectData {
 
     pub fn map(prototype: Option<ObjRef>, entries: Vec<(JsValue, JsValue)>) -> Self {
         Self {
-            props: Vec::new(),
+            props: PropertyList::new(),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Map(Box::new(
@@ -728,7 +818,7 @@ impl ObjectData {
 
     pub fn promise(prototype: Option<ObjRef>) -> Self {
         Self {
-            props: Vec::new(),
+            props: PropertyList::new(),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Promise(Box::new(PromiseData {
@@ -745,7 +835,7 @@ impl ObjectData {
 
     pub fn set(prototype: Option<ObjRef>, values: Vec<JsValue>) -> Self {
         Self {
-            props: Vec::new(),
+            props: PropertyList::new(),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Set(Box::new(values.into_iter().map(MapKey).collect())),
@@ -757,7 +847,7 @@ impl ObjectData {
 
     pub fn error(prototype: Option<ObjRef>) -> Self {
         Self {
-            props: Vec::new(),
+            props: PropertyList::new(),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Error,
@@ -769,7 +859,7 @@ impl ObjectData {
 
     pub fn array_buffer(bytes: ByteBuffer, prototype: Option<ObjRef>) -> Self {
         Self {
-            props: Vec::new(),
+            props: PropertyList::new(),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::ArrayBuffer(ArrayBufferData { bytes }),
@@ -787,7 +877,7 @@ impl ObjectData {
         prototype: Option<ObjRef>,
     ) -> Self {
         Self {
-            props: Vec::new(),
+            props: PropertyList::new(),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::DataView(Box::new(DataViewData {
@@ -804,7 +894,7 @@ impl ObjectData {
 
     pub fn typed_array(data: TypedArrayData, prototype: Option<ObjRef>) -> Self {
         Self {
-            props: Vec::new(),
+            props: PropertyList::new(),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::TypedArray(Box::new(data)),
@@ -816,7 +906,7 @@ impl ObjectData {
 
     pub fn date(value: f64, prototype: Option<ObjRef>) -> Self {
         Self {
-            props: Vec::new(),
+            props: PropertyList::new(),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Date(value),
@@ -828,7 +918,7 @@ impl ObjectData {
 
     pub fn regexp(data: Rc<RegExpData>, prototype: Option<ObjRef>) -> Self {
         Self {
-            props: Vec::new(),
+            props: PropertyList::new(),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::RegExp(data),
@@ -850,7 +940,7 @@ impl ObjectData {
         matches!(self.kind, ObjectKind::Error)
     }
 
-    pub fn function(&self) -> Option<Rc<JsFunction>> {
+    pub fn function(&self) -> Option<FunctionRef> {
         match &self.kind {
             ObjectKind::Function(function) => Some(function.clone()),
             _ => None,
@@ -931,7 +1021,7 @@ impl ObjectData {
         self.props.remove(slot as usize);
         if self.props.capacity() > 64 && self.props.capacity() > self.props.len().saturating_mul(2)
         {
-            self.props.shrink_to(self.props.len().max(8));
+            self.props.shrink_to_fit();
         }
         if self.is_prototype {
             PROTOTYPE_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -1187,7 +1277,7 @@ pub use wrappers::*;
 impl crate::gc::Trace for Property {
     crate::gc::custom_trace!(this, mark, tracer, {
         mark(&this.value, tracer);
-        if let Some(accessor) = &this.accessor {
+        if let Some(accessor) = this.accessor_ref() {
             if let Some(get) = &accessor.get {
                 mark(get, tracer);
             }

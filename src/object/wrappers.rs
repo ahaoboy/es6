@@ -173,11 +173,11 @@ fn traverse_property(mut prototype: Option<ObjRef>, key: &PropKey) -> JsValue {
 
 #[derive(Clone)]
 pub struct Function {
-    inner: Rc<JsFunction>,
+    inner: FunctionRef,
 }
 
 impl Function {
-    pub fn from_ref(inner: Rc<JsFunction>) -> Self {
+    pub fn from_ref(inner: FunctionRef) -> Self {
         Self { inner }
     }
 
@@ -185,7 +185,7 @@ impl Function {
         self.inner.name.clone()
     }
 
-    pub fn to_ref(&self) -> Rc<JsFunction> {
+    pub fn to_ref(&self) -> FunctionRef {
         self.inner.clone()
     }
 

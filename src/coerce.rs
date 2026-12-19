@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 use crate::gc::Gc;
 
 use crate::object::{ObjectKind, PropKey};
@@ -400,18 +402,68 @@ pub fn to_property_key(realm: &mut Realm, value: JsValue) -> JsResult<PropKey> {
     }
 }
 
+fn push_int32(buffer: &mut compact_str::CompactString, value: i32) {
+    let mut digits = [0u8; 11];
+    let mut index = digits.len();
+    let negative = value < 0;
+    let mut magnitude = value.unsigned_abs();
+    loop {
+        index -= 1;
+        digits[index] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if negative {
+        index -= 1;
+        digits[index] = b'-';
+    }
+    // SAFETY: only ASCII digits and an optional '-' were written.
+    buffer.push_str(unsafe { std::str::from_utf8_unchecked(&digits[index..]) });
+}
+
 #[inline(never)]
 pub fn add_values(realm: &mut Realm, left: JsValue, right: JsValue) -> JsResult<JsValue> {
     if let (Some(left), Some(right)) = (left.as_number(), right.as_number()) {
         return Ok(JsValue::number(left + right));
     }
-    // String + string builds the result once instead of copying both
-    // operands through `to_string` first.
-    if let (JsValue::String(left), JsValue::String(right)) = (&left, &right) {
-        let mut buffer = compact_str::CompactString::with_capacity(left.len() + right.len());
-        buffer.push_str(left.as_str());
-        buffer.push_str(right.as_str());
-        return Ok(JsValue::String(crate::string::JsString::from(buffer)));
+    // String + string/primitive builds the result once instead of copying
+    // both operands through `to_string` first.
+    match (&left, &right) {
+        (JsValue::String(left), JsValue::String(right)) => {
+            let mut buffer = compact_str::CompactString::with_capacity(left.len() + right.len());
+            buffer.push_str(left.as_str());
+            buffer.push_str(right.as_str());
+            return Ok(JsValue::String(crate::string::JsString::from(buffer)));
+        }
+        (JsValue::String(text), JsValue::Int(number)) => {
+            let mut buffer = compact_str::CompactString::with_capacity(text.len() + 11);
+            buffer.push_str(text.as_str());
+            push_int32(&mut buffer, *number);
+            return Ok(JsValue::String(crate::string::JsString::from(buffer)));
+        }
+        (JsValue::Int(number), JsValue::String(text)) => {
+            let mut buffer = compact_str::CompactString::with_capacity(text.len() + 11);
+            push_int32(&mut buffer, *number);
+            buffer.push_str(text.as_str());
+            return Ok(JsValue::String(crate::string::JsString::from(buffer)));
+        }
+        (JsValue::String(text), JsValue::Bool(value)) => {
+            let suffix = if *value { "true" } else { "false" };
+            let mut buffer = compact_str::CompactString::with_capacity(text.len() + suffix.len());
+            buffer.push_str(text.as_str());
+            buffer.push_str(suffix);
+            return Ok(JsValue::String(crate::string::JsString::from(buffer)));
+        }
+        (JsValue::Bool(value), JsValue::String(text)) => {
+            let prefix = if *value { "true" } else { "false" };
+            let mut buffer = compact_str::CompactString::with_capacity(text.len() + prefix.len());
+            buffer.push_str(prefix);
+            buffer.push_str(text.as_str());
+            return Ok(JsValue::String(crate::string::JsString::from(buffer)));
+        }
+        _ => {}
     }
     let left = to_primitive_hint(realm, left, Hint::Default)?;
     let right = to_primitive_hint(realm, right, Hint::Default)?;

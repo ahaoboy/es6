@@ -4,6 +4,7 @@
 //! `cur_sp` and the operand stack of `JS_CallInternal` (quickjs.c:18051).
 //! The frame is heap owned so `await` and generator `yield` can move it into
 //! the job queue and back.
+#![allow(unsafe_code)]
 
 use std::rc::Rc;
 
@@ -61,9 +62,16 @@ pub(crate) struct Frame {
     pub(crate) local_frames: Vec<(usize, usize)>,
     /// Base and size of the innermost local scope, cached so the dominant
     /// `depth == 0` access does not walk `local_frames` (QuickJS keeps the
-    /// equivalent in `JSStackFrame.slots`).
+    /// equivalent in `JSStackFrame.slots`). The next two enclosing scopes
+    /// are cached as well because loop scopes commonly place variables at
+    /// depths 1 and 2.
     pub(crate) local_offset: usize,
     pub(crate) local_size: usize,
+    pub(crate) local_depth: usize,
+    local_parent_offset: usize,
+    local_parent_size: usize,
+    local_parent2_offset: usize,
+    local_parent2_size: usize,
     pub(crate) locals: Vec<JsValue>,
     pub(crate) this: JsValue,
     /// A sloppy call with an undefined/null receiver: this resolves to the
@@ -86,6 +94,11 @@ impl Frame {
             local_frames: Vec::new(),
             local_offset: 0,
             local_size: 0,
+            local_depth: 0,
+            local_parent_offset: 0,
+            local_parent_size: 0,
+            local_parent2_offset: 0,
+            local_parent2_size: 0,
             locals: Vec::new(),
             this: JsValue::Undefined,
             global_this: false,
@@ -105,19 +118,31 @@ impl Frame {
     pub(crate) fn begin(&mut self, own_env: bool) {
         self.local_offset = 0;
         self.local_size = 0;
+        self.local_depth = 0;
+        self.local_parent_offset = 0;
+        self.local_parent_size = 0;
+        self.local_parent2_offset = 0;
+        self.local_parent2_size = 0;
         let size = self.definition.env_size as usize;
-        self.locals.resize(size, JsValue::Undefined);
+        self.locals.clear();
+        self.locals.reserve(size);
         self.local_frames.push((0, size));
         self.local_size = size;
+        self.local_depth = 1;
         // Leading plain parameters land directly in their slots, like
-        // QuickJS' contiguous argument buffer (quickjs.c:18132). Captured
-        // parameters are read from the environment, so both stores receive
-        // the value; a write later updates only the captured one.
+        // QuickJS' contiguous argument buffer (quickjs.c,18132). Fill each
+        // slot once instead of initializing to `undefined` and overwriting.
         let simple = (self.definition.simple_params as usize).min(size);
-        for index in 0..simple {
-            if let Some(value) = self.arguments.get(index) {
-                self.locals[index] = value.clone();
-            }
+        for index in 0..size {
+            let value = if index < simple {
+                self.arguments
+                    .get(index)
+                    .cloned()
+                    .unwrap_or(JsValue::Undefined)
+            } else {
+                JsValue::Undefined
+            };
+            self.locals.push(value);
         }
         if self.definition.is_class_fields {
             for slot in 0..size {
@@ -167,10 +192,12 @@ impl Frame {
         }
         self.local_offset = 0;
         self.local_size = 0;
+        self.local_depth = 0;
+        self.local_parent_offset = 0;
+        self.local_parent_size = 0;
+        self.local_parent2_offset = 0;
+        self.local_parent2_size = 0;
         self.env = None;
-        // Release the last function's bytecode graph instead of pinning it
-        // in the frame pool.
-        self.definition = FunctionDef::empty();
         self.this = JsValue::Undefined;
         self.global_this = false;
         self.callee = None;
@@ -192,16 +219,58 @@ impl Frame {
     pub(crate) fn restore_scope(&mut self, local_frames: usize, locals: usize) {
         self.local_frames.truncate(local_frames);
         self.locals.truncate(locals);
-        match self.local_frames.last() {
-            Some((offset, size)) => {
-                self.local_offset = *offset;
-                self.local_size = *size;
+        self.refresh_scope_cache();
+    }
+
+    #[inline(always)]
+    fn refresh_scope_cache(&mut self) {
+        let count = self.local_frames.len();
+        self.local_depth = count;
+        let get = |index: usize| {
+            if count > index {
+                self.local_frames[count - 1 - index]
+            } else {
+                (0, 0)
             }
-            None => {
-                self.local_offset = 0;
-                self.local_size = 0;
-            }
+        };
+        (self.local_offset, self.local_size) = get(0);
+        (self.local_parent_offset, self.local_parent_size) = get(1);
+        (self.local_parent2_offset, self.local_parent2_size) = get(2);
+    }
+
+    /// Push a flat lexical scope frame for a block or loop variable.
+    #[inline(always)]
+    pub(crate) fn push_local_frame(&mut self, offset: usize, size: usize) {
+        self.local_frames.push((offset, size));
+        self.local_depth += 1;
+        self.local_parent2_offset = self.local_parent_offset;
+        self.local_parent2_size = self.local_parent_size;
+        self.local_parent_offset = self.local_offset;
+        self.local_parent_size = self.local_size;
+        self.local_offset = offset;
+        self.local_size = size;
+    }
+
+    /// Pop the innermost local scope frame, returning its `(offset, size)`.
+    #[inline(always)]
+    pub(crate) fn pop_local_frame(&mut self) -> Option<(usize, usize)> {
+        let popped = self.local_frames.pop()?;
+        self.refresh_scope_cache();
+        Some(popped)
+    }
+
+    #[inline(always)]
+    fn scope_bounds(&self, depth: u16) -> Option<(usize, usize)> {
+        let depth = depth as usize;
+        if depth >= self.local_depth {
+            return None;
         }
+        Some(match depth {
+            0 => (self.local_offset, self.local_size),
+            1 => (self.local_parent_offset, self.local_parent_size),
+            2 => (self.local_parent2_offset, self.local_parent2_size),
+            _ => self.local_frames[self.local_depth - 1 - depth],
+        })
     }
 
     /// Index into `locals` for a flat (non-captured) slot at `depth`.
@@ -210,19 +279,12 @@ impl Frame {
         if slot & crate::bytecode::ENV_SLOT != 0 {
             return None;
         }
-        let (offset, size) = if depth == 0 {
-            (self.local_offset, self.local_size)
-        } else {
-            let count = self.local_frames.len();
-            let depth = depth as usize;
-            if depth >= count {
-                return None;
-            }
-            self.local_frames[count - 1 - depth]
-        };
+        let (offset, size) = self.scope_bounds(depth)?;
         let slot = slot as usize;
         if slot < size {
-            Some(offset + slot)
+            let index = offset + slot;
+            debug_assert!(index < self.locals.len());
+            Some(index)
         } else {
             None
         }
@@ -240,30 +302,17 @@ impl Frame {
 
             return value;
         }
-        if depth == 0 {
-            let slot = slot as usize;
-            if slot < self.local_size
-                && let Some(value) = self.locals.get(self.local_offset + slot)
-            {
-                return value.clone();
-            }
-
+        let Some((offset, size)) = self.scope_bounds(depth) else {
             return JsValue::Undefined;
-        }
-        let count = self.local_frames.len();
-        let depth = depth as usize;
-        if depth >= count {
-            return JsValue::Undefined;
-        }
-        let (offset, size) = self.local_frames[count - 1 - depth];
+        };
         let slot = slot as usize;
-        if slot >= size {
-            return JsValue::Undefined;
+        if slot < size {
+            let index = offset + slot;
+            debug_assert!(index < self.locals.len());
+            // SAFETY: the scope layout validated the slot.
+            return unsafe { self.locals.get_unchecked(index).clone() };
         }
-        self.locals
-            .get(offset + slot)
-            .cloned()
-            .unwrap_or(JsValue::Undefined)
+        JsValue::Undefined
     }
 
     /// Borrow a local slot without cloning it. Returns `None` for captured
@@ -273,19 +322,13 @@ impl Frame {
         if slot & crate::bytecode::ENV_SLOT != 0 {
             return None;
         }
-        let (offset, size) = if depth == 0 {
-            (self.local_offset, self.local_size)
-        } else {
-            let count = self.local_frames.len();
-            let depth = depth as usize;
-            if depth >= count {
-                return None;
-            }
-            self.local_frames[count - 1 - depth]
-        };
+        let (offset, size) = self.scope_bounds(depth)?;
         let slot = slot as usize;
         if slot < size {
-            self.locals.get(offset + slot)
+            let index = offset + slot;
+            debug_assert!(index < self.locals.len());
+            // SAFETY: the scope layout validated the slot.
+            Some(unsafe { self.locals.get_unchecked(index) })
         } else {
             None
         }
@@ -301,25 +344,16 @@ impl Frame {
             }
             return;
         }
-        if depth == 0 {
-            let slot = slot as usize;
-
-            if slot < self.local_size
-                && let Some(target) = self.locals.get_mut(self.local_offset + slot)
-            {
-                *target = value;
-            }
+        let Some((offset, size)) = self.scope_bounds(depth) else {
             return;
-        }
-        let count = self.local_frames.len();
-        let depth = depth as usize;
-        if depth < count {
-            let (offset, size) = self.local_frames[count - 1 - depth];
-            let slot = slot as usize;
-            if slot < size
-                && let Some(target) = self.locals.get_mut(offset + slot)
-            {
-                *target = value;
+        };
+        let slot = slot as usize;
+        if slot < size {
+            let index = offset + slot;
+            debug_assert!(index < self.locals.len());
+            // SAFETY: the scope layout validated the slot.
+            unsafe {
+                *self.locals.get_unchecked_mut(index) = value;
             }
         }
     }

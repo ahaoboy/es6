@@ -180,21 +180,25 @@ pub(crate) fn run_frame(
 
 /// Interpreter loop: fetch, dispatch, handle suspension and exceptions. The
 /// counterpart of the opcode switch in `JS_CallInternal` (quickjs.c:18051).
+#[allow(unsafe_code)]
 fn run_loop(realm: &mut Realm, mut frame: Box<Frame>) -> JsResult<RunOutcome> {
     // The frame owns the definition for the whole run and no opcode replaces
-    // it. Copying the small `Op` value out of the bytecode vector keeps the
-    // borrow confined to the fetch, so the loop needs no raw slice.
+    // it. Cache the immutable bytecode base/length so the hot dispatch loop
+    // avoids a bounds check and an Rc dereference on every opcode.
+    let code_ptr = frame.definition.code.as_ptr();
+    let code_len = frame.definition.code.len();
+    // SAFETY: `frame.definition` owns an immutable `Vec<Op>` for the whole
+    // duration of `run_loop`; only `Op::Copy` values are read from the slice.
     // Program counter kept in a register; synchronized with `frame.pc` when
     // an opcode suspends, unwinds or returns.
     let mut pc = frame.pc;
     loop {
-        let code_len = frame.definition.code.len();
         if pc >= code_len {
             frame.pc = pc;
             recycle_frame(realm, frame);
             return Ok(RunOutcome::Return(JsValue::Undefined));
         }
-        let op = frame.definition.code[pc];
+        let op = unsafe { *code_ptr.add(pc) };
         pc += 1;
         let step = ops::execute_op(realm, &mut frame, &mut pc, op);
         match step {

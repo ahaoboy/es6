@@ -152,6 +152,8 @@ pub struct Realm {
     pub weak_map_proto: ObjRef,
     pub weak_set_proto: ObjRef,
     pub typed_array_protos: std::collections::HashMap<crate::object::TypedArrayKind, ObjRef>,
+    /// Shared initial shape for function objects (`length`, `name`).
+    function_shape: Rc<crate::object::Shape>,
     pub symbol_counter: u32,
     pub symbols: Vec<crate::string::JsString>,
     pub symbol_registry: std::collections::HashMap<String, u32>,
@@ -270,6 +272,7 @@ impl Realm {
             weak_map_proto,
             weak_set_proto,
             typed_array_protos,
+            function_shape: crate::object::function_shape(),
             symbol_counter: 1,
             symbols: Vec::new(),
             symbol_registry: std::collections::HashMap::new(),
@@ -436,13 +439,14 @@ impl Realm {
     /// QuickJS `JS_CLASS_GENERATOR`.
     pub fn generator(
         &self,
-        function: Rc<JsFunction>,
+        function: crate::object::FunctionRef,
         this: JsValue,
         arguments: Vec<JsValue>,
     ) -> ObjRef {
         let mut data = ObjectData::ordinary(Some(self.generator_proto.clone()));
         data.kind = ObjectKind::Generator(Box::new(crate::object::GeneratorData {
-            function: Rc::try_unwrap(function).unwrap_or_else(|shared| (*shared).clone()),
+            function: crate::object::FunctionRef::try_unwrap(function)
+                .unwrap_or_else(|shared| (*shared).clone()),
             this,
             arguments,
             state: crate::object::GeneratorState::SuspendedStart,
@@ -456,7 +460,8 @@ impl Realm {
         length: u32,
         function: impl Fn(&mut Realm, &JsValue, &[JsValue]) -> JsResult<JsValue> + 'static,
     ) -> JsValue {
-        let function = Rc::new(JsFunction::native(name, length, function));
+        let function =
+            crate::object::FunctionRef::new(JsFunction::native(name, length, function));
         JsValue::Object(self.function_object(function))
     }
 
@@ -470,7 +475,7 @@ impl Realm {
         data: crate::object::NativeData,
         function: impl Fn(&mut Realm, &JsValue, &[JsValue], &[JsValue]) -> JsResult<JsValue> + 'static,
     ) -> JsValue {
-        let function = Rc::new(JsFunction {
+        let function = crate::object::FunctionRef::new(JsFunction {
             name: Rc::from(name),
             length,
             native: None,
@@ -487,10 +492,11 @@ impl Realm {
         JsValue::Object(self.function_object(function))
     }
 
-    pub fn function_object(&self, function: Rc<JsFunction>) -> ObjRef {
-        allocate(ObjectData::new_function(
+    pub fn function_object(&self, function: crate::object::FunctionRef) -> ObjRef {
+        allocate(ObjectData::new_function_with_shape(
             function,
             Some(self.function_proto.clone()),
+            self.function_shape.clone(),
         ))
     }
 
@@ -498,6 +504,17 @@ impl Realm {
         &self,
         def: Rc<FunctionDef>,
         env: EnvRef,
+        this: Option<JsValue>,
+    ) -> JsValue {
+        self.make_js_function_inner(def, Some(env), this, None)
+    }
+
+    /// Create a function object without forcing an environment frame when
+    /// the function does not capture any bindings.
+    pub fn make_closure(
+        &self,
+        def: Rc<FunctionDef>,
+        env: Option<EnvRef>,
         this: Option<JsValue>,
     ) -> JsValue {
         self.make_js_function_inner(def, env, this, None)
@@ -511,8 +528,13 @@ impl Realm {
         has_super: bool,
     ) -> JsValue {
         // Class wiring immediately reads `.prototype`, so build it eagerly.
-        let value =
-            self.make_js_function_inner_with_super(def, env, None, instance_init, has_super);
+        let value = self.make_js_function_inner_with_super(
+            def,
+            Some(env),
+            None,
+            instance_init,
+            has_super,
+        );
         let function = match &value {
             JsValue::Object(object) => match &object.borrow().kind {
                 crate::object::ObjectKind::Function(function) => {
@@ -531,7 +553,7 @@ impl Realm {
     fn make_js_function_inner(
         &self,
         def: Rc<FunctionDef>,
-        env: EnvRef,
+        env: Option<EnvRef>,
         this: Option<JsValue>,
         instance_init: Option<Rc<FunctionDef>>,
     ) -> JsValue {
@@ -541,7 +563,7 @@ impl Realm {
     fn make_js_function_inner_with_super(
         &self,
         def: Rc<FunctionDef>,
-        env: EnvRef,
+        env: Option<EnvRef>,
         this: Option<JsValue>,
         instance_init: Option<Rc<FunctionDef>>,
         has_super: bool,
@@ -550,14 +572,14 @@ impl Realm {
         let length = def.length;
         let is_arrow = def.is_arrow;
         let lexical_this = if is_arrow { this } else { None };
-        let function = Rc::new(JsFunction {
+        let function = crate::object::FunctionRef::new(JsFunction {
             name,
             length,
             native: None,
             native_data: None,
             data: None,
             def: Some(def),
-            env: Some(env),
+            env,
             bound: None,
             lexical_this,
             instance_init,

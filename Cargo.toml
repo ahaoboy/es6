@@ -10,7 +10,7 @@ serde = ["dep:serde"]
 # Optional CLDR/ICU4X-backed Intl support. Kept out of the default build
 # because the locale data and time zone database add significant binary size.
 intl = ["dep:icu_datetime", "dep:icu_locale", "dep:writeable", "dep:jiff"]
-cli = ["dep:clap", "dep:miette"]
+cli = ["dep:clap", "dep:miette", "dep:ctrlc"]
 console = []
 fs = []
 os = ["dep:sysinfo"]
@@ -37,16 +37,24 @@ sysinfo = { version = "0.39", optional = true, default-features = false, feature
   "system",
 ] }
 clap = { version = "4", features = ["derive"], optional = true }
+ctrlc = { version = "3", optional = true }
 miette = { version = "7", features = ["fancy"], optional = true }
 git-version = "0.3.9"
 const-str = "1.1.0"
 
-[dev-dependencies]
-ctrlc = "3"
-
 [[bin]]
 name = "es6"
 path = "src/main.rs"
+required-features = ["cli"]
+
+[[example]]
+name = "bench"
+path = "examples/bench.rs"
+required-features = ["serde"]
+
+[[example]]
+name = "repl"
+path = "examples/repl.rs"
 required-features = ["cli"]
 
 [profile.release]

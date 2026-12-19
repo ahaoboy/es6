@@ -13,6 +13,7 @@ pub enum Constant {
     Function(Rc<FunctionDef>),
     Class(Rc<ClassDef>),
     Strings(Rc<[JsString]>),
+    ObjectTemplate(Rc<crate::object::LiteralTemplate>),
     Regex {
         source: Rc<str>,
         flags: Rc<str>,
@@ -77,20 +78,16 @@ pub struct FunctionDef {
     /// way, quickjs.c:18132).
     pub simple_params: u16,
     pub source: String,
-    /// Lazily built `name` property atom: every closure creation would
-    /// otherwise allocate a fresh string for the same bytecode name.
-    pub name_atom: RefCell<Option<crate::string::JsString>>,
+    /// Cached `name` property atom shared by every closure created from this
+    /// bytecode.
+    pub name_atom: JsString,
 }
 
 impl FunctionDef {
     /// The cached `name` atom for this function's `.name` property.
-    pub fn name_atom(&self) -> crate::string::JsString {
-        if let Some(atom) = &*self.name_atom.borrow() {
-            return atom.clone();
-        }
-        let atom = crate::string::JsString::from(self.name.as_ref());
-        *self.name_atom.borrow_mut() = Some(atom.clone());
-        atom
+    #[inline(always)]
+    pub fn name_atom(&self) -> JsString {
+        self.name_atom.clone()
     }
     /// Shared placeholder used by recycled activation records.
     pub fn empty() -> Rc<Self> {
@@ -112,7 +109,7 @@ impl FunctionDef {
                 is_class_fields: false,
                 simple_params: 0,
                 source: String::new(),
-                name_atom: RefCell::new(None),
+                name_atom: JsString::from(""),
             });
         }
         EMPTY.with(|empty| empty.clone())
@@ -194,7 +191,19 @@ pub enum Op {
         key: u32,
         cache: u32,
     },
+    /// Statement-position `local.prop = value`.
+    SetVarPropConstDiscard {
+        depth: u16,
+        slot: u16,
+        key: u32,
+        cache: u32,
+    },
     SetThisPropConstKeep {
+        key: u32,
+        cache: u32,
+    },
+    /// Statement-position `this.prop = value`.
+    SetThisPropConstDiscard {
         key: u32,
         cache: u32,
     },
@@ -273,6 +282,13 @@ pub enum Op {
         index_depth: u16,
         index_slot: u16,
     },
+    /// Statement-position `object[index] = value`.
+    SetIndexVarDiscard {
+        object_depth: u16,
+        object_slot: u16,
+        index_depth: u16,
+        index_slot: u16,
+    },
     /// `object[++index]` / `object[index++]`.
     GetIndexUpdate {
         object_depth: u16,
@@ -290,6 +306,11 @@ pub enum Op {
         key: u32,
         cache: u32,
     },
+    /// Statement-position `object.prop = value`.
+    SetPropConstDiscard {
+        key: u32,
+        cache: u32,
+    },
     SetPropConstKeep {
         key: u32,
         cache: u32,
@@ -301,12 +322,8 @@ pub enum Op {
     NewObject,
     /// Object literal with static keys: `count` values are on the stack.
     NewObjectFrom {
-        keys: u32,
+        template: u32,
         count: u16,
-        /// Per-site property-map template cache, so repeated evaluation of
-        /// the literal clones a prepared map instead of re-hashing each key
-        /// (QuickJS reuses a shape the same way).
-        cache: u32,
     },
     NewArray(u32),
     ArrayPush,
@@ -401,6 +418,25 @@ pub enum Op {
     },
     /// `left + right` for two resolved locals, pushing the result.
     AddVars {
+        left_depth: u16,
+        left_slot: u16,
+        right_depth: u16,
+        right_slot: u16,
+    },
+    /// `dst = (left + right) | 0` fused into one dispatch, leaving the
+    /// stored value on the stack.
+    AddVarsToInt32Store {
+        dst_depth: u16,
+        dst_slot: u16,
+        left_depth: u16,
+        left_slot: u16,
+        right_depth: u16,
+        right_slot: u16,
+    },
+    /// Statement form of `dst = (left + right) | 0`.
+    AddVarsToInt32StoreDiscard {
+        dst_depth: u16,
+        dst_slot: u16,
         left_depth: u16,
         left_slot: u16,
         right_depth: u16,
@@ -515,6 +551,14 @@ pub enum Op {
         dst_slot: u16,
         src_depth: u16,
         src_slot: u16,
+    },
+    /// Statement-position `dst op= <expression>`: the old value and the
+    /// expression result are on the stack; combines and stores them without
+    /// materializing the assignment result.
+    BinaryVarFromStackDiscard {
+        op: BinaryKind,
+        depth: u16,
+        slot: u16,
     },
     /// `local + constant`, pushing the result.
     AddVarConst {

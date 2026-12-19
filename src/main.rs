@@ -1,12 +1,14 @@
-﻿#![forbid(unsafe_code)]
+#![forbid(unsafe_code)]
 
 use std::fmt;
-use std::io::Read;
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
-use es6::{Error as JsError, JsValue, Runtime};
+use es6::{Context, Error as JsError, Function, JsValue, Runtime, Value};
 use miette::{Diagnostic, LabeledSpan, NamedSource, Report, SourceCode};
 
 /// A small ECMAScript engine with a QuickJS-style bytecode VM.
@@ -33,16 +35,34 @@ struct Cli {
     /// Evaluate the input as an ES module (`import`/`export`).
     #[arg(short = 'm', long = "module")]
     module: bool,
+
+    /// Start an interactive REPL after the script, or use REPL mode for stdin.
+    #[arg(short = 'i', long = "interactive")]
+    interactive: bool,
+
+    /// Check syntax and compilation without executing the program.
+    #[arg(short = 'c', long = "check", conflicts_with = "interactive")]
+    check: bool,
+
+    /// Arguments passed to the script in globalThis.scriptArgs.
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    args: Vec<String>,
 }
 
 fn main() -> ExitCode {
+    let cli = Cli::parse();
+
     // The interpreter uses the native stack for JS calls, like QuickJS'
     // explicit stack limit; give deeply recursive programs the same headroom
     // a standalone qjs build has.
     match std::thread::Builder::new()
         .name("es6".into())
         .stack_size(es6::DEFAULT_STACK_SIZE)
-        .spawn(run_main)
+        .spawn(move || run_main(cli))
     {
         Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),
         Err(error) => {
@@ -52,8 +72,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_main() -> ExitCode {
-    match run() {
+fn run_main(cli: Cli) -> ExitCode {
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(report) => {
             eprintln!("{report:?}");
@@ -62,60 +82,217 @@ fn run_main() -> ExitCode {
     }
 }
 
-fn run() -> miette::Result<()> {
-    let cli = Cli::parse();
-    let (source, name) = match (cli.eval, cli.file) {
-        (Some(source), _) => (source, "<eval>".to_string()),
+fn run(cli: Cli) -> miette::Result<()> {
+    let Cli {
+        file,
+        eval,
+        quiet,
+        module,
+        interactive,
+        check,
+        args,
+    } = cli;
+
+    let stdin_is_terminal = io::stdin().is_terminal();
+    let interactive = interactive || (file.is_none() && eval.is_none() && stdin_is_terminal);
+    let module = module
+        || file
+            .as_ref()
+            .and_then(|path| path.extension())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("mjs"));
+    let mut script_args = Vec::new();
+
+    let input = match (eval, file) {
+        (Some(source), _) => Some((source, "<eval>".to_string())),
         (None, Some(path)) => {
             let name = path.display().to_string();
+            script_args.push(name.clone());
             let source = std::fs::read_to_string(&path)
                 .map_err(|error| miette::miette!("failed to read {name}: {error}"))?;
-            (source, name)
+            Some((source, name))
         }
+        (None, None) if interactive => None,
         (None, None) => {
             let mut source = String::new();
-            std::io::stdin()
+            io::stdin()
                 .read_to_string(&mut source)
                 .map_err(|error| miette::miette!("failed to read stdin: {error}"))?;
-            (source, "<stdin>".to_string())
+            Some((source, "<stdin>".to_string()))
         }
     };
+    script_args.extend(args);
+
+    if check {
+        let Some((source, name)) = input else {
+            return Err(miette::miette!(
+                "--check requires a script file, --eval, or piped stdin"
+            ));
+        };
+        return check_source(&source, &name, module);
+    }
 
     let runtime = Runtime::new().map_err(|error| miette::miette!("{error}"))?;
     let context = runtime.context();
-    let value = if cli.module {
-        context
-            .eval_module(&name, &source)
-            .map(|_| JsValue::Undefined)
-            .map_err(|error| Report::new(JsDiagnostic::new(error, &name, source.clone())))?
-    } else {
-        context
-            .eval(&source)
-            .map_err(|error| Report::new(JsDiagnostic::new(error, &name, source.clone())))?
-    };
+    install_script_args(&context, &script_args)?;
 
-    #[cfg(feature = "timers")]
-    context
-        .run_event_loop()
-        .map_err(|error| Report::new(JsDiagnostic::new(error, &name, source.clone())))?;
+    if let Some((source, name)) = input {
+        let value = if module {
+            context
+                .eval_module(&name, &source)
+                .map(|_| JsValue::Undefined)
+                .map_err(|error| Report::new(JsDiagnostic::new(error, &name, source.clone())))?
+        } else {
+            context
+                .eval(&source)
+                .map_err(|error| Report::new(JsDiagnostic::new(error, &name, source.clone())))?
+        };
 
-    if !cli.quiet && !matches!(value, JsValue::Undefined) && source_is_expression(&source) {
-        let text = context
-            .to_string(&value)
+        #[cfg(feature = "timers")]
+        context
+            .run_event_loop()
             .map_err(|error| Report::new(JsDiagnostic::new(error, &name, source.clone())))?;
-        println!("{text}");
+
+        if !quiet && !matches!(value, JsValue::Undefined) && source_is_expression(&source) {
+            let text = context
+                .to_string(&value)
+                .map_err(|error| Report::new(JsDiagnostic::new(error, &name, source.clone())))?;
+            println!("{text}");
+        }
     }
+
+    if interactive {
+        run_repl(&context, quiet)?;
+    }
+
+    Ok(())
+}
+
+fn install_script_args(context: &Context, values: &[String]) -> miette::Result<()> {
+    context
+        .with(|ctx| -> es6::Result<()> {
+            let array = ctx.array();
+            for value in values {
+                array.push(value.as_str())?;
+            }
+            ctx.globals().set("scriptArgs", array)?;
+            Ok(())
+        })
+        .map_err(|error| miette::miette!("{error}"))
+}
+
+fn check_source(source: &str, name: &str, module: bool) -> miette::Result<()> {
+    let mut program = es6::parser::parse(source).map_err(|error| {
+        Report::new(JsDiagnostic::new(
+            parse_error(error),
+            name,
+            source.to_string(),
+        ))
+    })?;
+    let result = if module {
+        es6::compiler::compile_module(&mut program)
+    } else {
+        es6::compiler::compile_program(&program)
+    };
+    result.map(|_| ()).map_err(|error| {
+        Report::new(JsDiagnostic::new(
+            parse_error(error),
+            name,
+            source.to_string(),
+        ))
+    })
+}
+
+fn parse_error(error: es6::parser::ParseError) -> JsError {
+    if error.offset > 0 || error.line > 0 {
+        JsError::syntax(error.message, error.offset, error.line, error.column)
+    } else {
+        JsError::message(error.to_string())
+    }
+}
+
+fn run_repl(context: &Context, quiet: bool) -> miette::Result<()> {
+    let _ = ctrlc::set_handler(|| std::process::exit(0));
+
+    let should_exit = Arc::new(AtomicBool::new(false));
+    let should_exit_clone = should_exit.clone();
+    context
+        .with(|ctx| -> es6::Result<()> {
+            ctx.globals().set(
+                "exit",
+                Function::new(ctx, move || {
+                    should_exit_clone.store(true, Ordering::Relaxed);
+                })?,
+            )?;
+            Ok(())
+        })
+        .map_err(|error| miette::miette!("{error}"))?;
+
+    let stdin_is_terminal = io::stdin().is_terminal();
+    let mut input = io::stdin().lock();
+
+    loop {
+        if should_exit.load(Ordering::Relaxed) {
+            break;
+        }
+
+        print!("> ");
+        io::stdout()
+            .flush()
+            .map_err(|error| miette::miette!("failed to flush stdout: {error}"))?;
+
+        let mut line = String::new();
+        let read = input
+            .read_line(&mut line)
+            .map_err(|error| miette::miette!("failed to read stdin: {error}"))?;
+        if read == 0 {
+            if stdin_is_terminal {
+                println!();
+            }
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        let result = context.with(|ctx| -> miette::Result<()> {
+            let value = ctx
+                .eval::<Value, _>(line.as_str())
+                .map_err(|error| Report::new(JsDiagnostic::new(error, "<repl>", line.clone())))?;
+            if !quiet && !value.is_undefined() {
+                let text = ctx.to_string(&value).map_err(|error| {
+                    Report::new(JsDiagnostic::new(error, "<repl>", line.clone()))
+                })?;
+                println!("{text}");
+            }
+            Ok(())
+        });
+        if let Err(report) = result {
+            eprintln!("{report:?}");
+        }
+
+        if !should_exit.load(Ordering::Relaxed) {
+            #[cfg(feature = "timers")]
+            if let Err(error) = context.run_event_loop() {
+                eprintln!(
+                    "{:?}",
+                    Report::new(JsDiagnostic::new(error, "<repl>", line.clone()))
+                );
+            }
+        }
+    }
+
     Ok(())
 }
 
 fn source_is_expression(source: &str) -> bool {
-    let trimmed = source.trim();
-    !trimmed.contains(';')
-        && !trimmed.starts_with("let ")
-        && !trimmed.starts_with("const ")
-        && !trimmed.starts_with("var ")
-        && !trimmed.starts_with("function ")
-        && !trimmed.starts_with("class ")
+    let Ok(program) = es6::parser::parse(source) else {
+        return false;
+    };
+    let body = program.list(program.body);
+    matches!(
+        body,
+        [statement] if matches!(program.stmt_kind(*statement), es6::ast::StmtKind::Expr(_))
+    )
 }
 
 #[derive(Debug)]

@@ -184,6 +184,9 @@ struct Compiler<'a> {
     /// Label of a loop directly under a label: statement, consumed by the
     /// loop compiler so continue label resolves.
     pending_label: Option<String>,
+    /// Top lexical frames whose bindings are temporarily out of scope for
+    /// the compiler while still occupying a runtime frame slot.
+    hidden_scopes: usize,
 }
 
 impl<'a> Compiler<'a> {
@@ -216,6 +219,7 @@ impl<'a> Compiler<'a> {
             super_allowed: false,
             needs_chain: false,
             pending_label: None,
+            hidden_scopes: 0,
         }
     }
 
@@ -260,7 +264,7 @@ impl<'a> Compiler<'a> {
             is_class_fields: name == "<class_fields>",
             simple_params: self.simple_params,
             source: self.source_name,
-            name_atom: std::cell::RefCell::new(None),
+            name_atom: crate::string::JsString::from(name),
         }
     }
 
@@ -430,7 +434,11 @@ impl<'a> Compiler<'a> {
 
     fn resolve(&mut self, name: &str) -> Option<VarRef> {
         let local_len = self.local_frames.len();
+        let hidden_start = local_len.saturating_sub(self.hidden_scopes);
         for (index, frame) in self.local_frames.iter().enumerate().rev() {
+            if index >= hidden_start {
+                continue;
+            }
             if let Some(binding) = frame.bindings.get(name) {
                 let depth = if binding.captured {
                     self.local_frames[index + 1..]

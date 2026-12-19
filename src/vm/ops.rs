@@ -3,6 +3,7 @@
 //! This is the Rust counterpart of the giant switch in QuickJS
 //! `JS_CallInternal` (quickjs.c:18051); the fused operands mirror QuickJS'
 //! short opcodes (`quickjs-opcode.h`).
+#![allow(unsafe_code)]
 
 use crate::gc::{Gc, GcRefCell};
 use std::rc::Rc;
@@ -152,75 +153,26 @@ pub(crate) fn execute_op(
             cache,
         } => {
             let value = pop(&mut frame.stack)?;
-            if let Some(object) = frame.get_var_ref(depth, slot) {
-                match frame.definition.prop_caches.get(cache as usize) {
-                    Some(prop_cache) => super::property::cached_set_const(
-                        realm,
-                        object,
-                        &frame.definition,
-                        key,
-                        &value,
-                        prop_cache,
-                    )?,
-                    None => {
-                        set_value_property(realm, object, &PropKey::from(""), value.clone(), true)?
-                    }
-                }
-            } else {
-                let object = frame.get_var(depth, slot);
-                match frame.definition.prop_caches.get(cache as usize) {
-                    Some(prop_cache) => super::property::cached_set_const(
-                        realm,
-                        &object,
-                        &frame.definition,
-                        key,
-                        &value,
-                        prop_cache,
-                    )?,
-                    None => {
-                        set_value_property(realm, &object, &PropKey::from(""), value.clone(), true)?
-                    }
-                }
-            }
+            set_var_prop_const(realm, frame, depth, slot, key, cache, &value)?;
             frame.stack.push(value);
+        }
+        Op::SetVarPropConstDiscard {
+            depth,
+            slot,
+            key,
+            cache,
+        } => {
+            let value = pop(&mut frame.stack)?;
+            set_var_prop_const(realm, frame, depth, slot, key, cache, &value)?;
         }
         Op::SetThisPropConstKeep { key, cache } => {
             let value = pop(&mut frame.stack)?;
-            if frame.global_this {
-                let object = JsValue::Object(realm.global.clone());
-                match frame.definition.prop_caches.get(cache as usize) {
-                    Some(prop_cache) => super::property::cached_set_const(
-                        realm,
-                        &object,
-                        &frame.definition,
-                        key,
-                        &value,
-                        prop_cache,
-                    )?,
-                    None => {
-                        set_value_property(realm, &object, &PropKey::from(""), value.clone(), true)?
-                    }
-                }
-            } else {
-                match frame.definition.prop_caches.get(cache as usize) {
-                    Some(prop_cache) => super::property::cached_set_const(
-                        realm,
-                        &frame.this,
-                        &frame.definition,
-                        key,
-                        &value,
-                        prop_cache,
-                    )?,
-                    None => set_value_property(
-                        realm,
-                        &frame.this,
-                        &PropKey::from(""),
-                        value.clone(),
-                        true,
-                    )?,
-                }
-            }
+            set_this_prop_const(realm, frame, key, cache, &value)?;
             frame.stack.push(value);
+        }
+        Op::SetThisPropConstDiscard { key, cache } => {
+            let value = pop(&mut frame.stack)?;
+            set_this_prop_const(realm, frame, key, cache, &value)?;
         }
         Op::CallVarMethodConst {
             depth,
@@ -313,11 +265,11 @@ pub(crate) fn execute_op(
         Op::GetLocal(slot) => {
             let slot = slot as usize;
             let value = if slot < frame.local_size {
-                frame
-                    .locals
-                    .get(frame.local_offset + slot)
-                    .cloned()
-                    .unwrap_or(JsValue::Undefined)
+                let index = frame.local_offset + slot;
+                debug_assert!(index < frame.locals.len());
+                // SAFETY: root-local slots are validated against the frame
+                // scope layout, which mirrors `locals`.
+                unsafe { frame.locals.get_unchecked(index).clone() }
             } else {
                 JsValue::Undefined
             };
@@ -326,19 +278,20 @@ pub(crate) fn execute_op(
         Op::SetLocal(slot) => {
             let value = pop(&mut frame.stack)?;
             let slot = slot as usize;
-            if slot < frame.local_size
-                && let Some(target) = frame.locals.get_mut(frame.local_offset + slot)
-            {
-                *target = value;
+            if slot < frame.local_size {
+                let index = frame.local_offset + slot;
+                debug_assert!(index < frame.locals.len());
+                // SAFETY: see `GetLocal`.
+                unsafe {
+                    *frame.locals.get_unchecked_mut(index) = value;
+                }
             }
         }
         Op::GetVar { depth, slot } => {
             let value = if let Some(index) = frame.local_index(depth, slot) {
-                frame
-                    .locals
-                    .get(index)
-                    .cloned()
-                    .unwrap_or(JsValue::Undefined)
+                debug_assert!(index < frame.locals.len());
+                // SAFETY: `local_index` validated the slot.
+                unsafe { frame.locals.get_unchecked(index).clone() }
             } else {
                 frame.get_var(depth, slot)
             };
@@ -347,7 +300,11 @@ pub(crate) fn execute_op(
         Op::SetVar { depth, slot } => {
             let value = pop(&mut frame.stack)?;
             if let Some(index) = frame.local_index(depth, slot) {
-                frame.locals[index] = value;
+                debug_assert!(index < frame.locals.len());
+                // SAFETY: `local_index` validated the slot.
+                unsafe {
+                    *frame.locals.get_unchecked_mut(index) = value;
+                }
             } else {
                 frame.set_var(depth, slot, value);
             }
@@ -432,7 +389,7 @@ pub(crate) fn execute_op(
                 frame.local_index(index_depth, index_slot),
             ) && let (JsValue::Object(object), JsValue::Int(key)) =
                 (&frame.locals[object_index], &frame.locals[index])
-                && let Some(value) = object.borrow().get_index_value(*key) {
+                && let Some(value) = object.get_unchecked().get_index_value(*key) {
                     frame.stack.push(value);
                     return Ok(Step::Continue);
                 }
@@ -477,6 +434,17 @@ pub(crate) fn execute_op(
             set_element_value(realm, &object, index, value.clone())?;
             frame.stack.push(value);
         }
+        Op::SetIndexVarDiscard {
+            object_depth,
+            object_slot,
+            index_depth,
+            index_slot,
+        } => {
+            let value = pop(&mut frame.stack)?;
+            let object = frame.get_var(object_depth, object_slot);
+            let index = frame.get_var(index_depth, index_slot);
+            set_element_value(realm, &object, index, value)?;
+        }
         Op::SetPropKeep => {
             let value = pop(&mut frame.stack)?;
             let key = pop(&mut frame.stack)?;
@@ -515,39 +483,18 @@ pub(crate) fn execute_op(
         Op::SetPropConst { key, cache } => {
             let value = pop(&mut frame.stack)?;
             let object = pop(&mut frame.stack)?;
-            match frame.definition.prop_caches.get(cache as usize) {
-                Some(prop_cache) => super::property::cached_set_const(
-                    realm,
-                    &object,
-                    &frame.definition,
-                    key,
-                    &value,
-                    prop_cache,
-                )?,
-                None => {
-                    let key = property_key_from_constant(&frame.definition, key)?;
-                    set_value_property(realm, &object, &key, value.clone(), true)?;
-                }
-            }
+            set_prop_const(realm, frame, &object, key, cache, &value)?;
             frame.stack.push(value);
+        }
+        Op::SetPropConstDiscard { key, cache } => {
+            let value = pop(&mut frame.stack)?;
+            let object = pop(&mut frame.stack)?;
+            set_prop_const(realm, frame, &object, key, cache, &value)?;
         }
         Op::SetPropConstKeep { key, cache } => {
             let value = pop(&mut frame.stack)?;
             let object = pop(&mut frame.stack)?;
-            match frame.definition.prop_caches.get(cache as usize) {
-                Some(prop_cache) => super::property::cached_set_const(
-                    realm,
-                    &object,
-                    &frame.definition,
-                    key,
-                    &value,
-                    prop_cache,
-                )?,
-                None => {
-                    let key = property_key_from_constant(&frame.definition, key)?;
-                    set_value_property(realm, &object, &key, value, true)?;
-                }
-            }
+            set_prop_const(realm, frame, &object, key, cache, &value)?;
             frame.stack.push(object);
         }
         Op::DefineAccessor { is_getter } => {
@@ -564,45 +511,8 @@ pub(crate) fn execute_op(
             }
         }
         Op::NewObject => frame.stack.push(JsValue::Object(realm.object())),
-        Op::NewObjectFrom { keys, count, cache } => {
-            let count = count as usize;
-            if frame.stack.len() < count {
-                return Err(realm.type_error("Stack underflow"));
-            }
-            let start = frame.stack.len() - count;
-            // The per-site template is built once and shared: shape and
-            // property descriptors are copied while values are filled from
-            // the stack in the same pass.
-            let (shape, props) = {
-                let mut entry = frame.definition.prop_caches[cache as usize].borrow_mut();
-                if entry.literal.is_none() {
-                    let keys = constant_strings(&frame.definition, keys);
-                    let keys: Vec<crate::object::PropKey> = keys
-                        .iter()
-                        .map(|key| crate::object::key_from_string(key.clone()))
-                        .collect();
-                    entry.literal = Some(crate::object::LiteralTemplate::new(&keys));
-                }
-                let template = entry.literal.as_ref().expect("literal template");
-                let shape = template.shape.clone();
-                let props = template
-                    .props
-                    .iter()
-                    .enumerate()
-                    .map(|(index, property)| {
-                        let mut property = property.clone();
-                        if let Some(value) = frame.stack.get(start + index) {
-                            property.value = value.clone();
-                        }
-                        property
-                    })
-                    .collect();
-                (shape, props)
-            };
-            let data = ObjectData::from_literal(Some(realm.object_proto.clone()), shape, props);
-            let object = crate::gc::allocate_object(data);
-            frame.stack.truncate(start);
-            frame.stack.push(JsValue::Object(object));
+        Op::NewObjectFrom { template, count } => {
+            new_object_from(realm, frame, template, count)?;
         }
         Op::NewArray(count) => {
             let count = count as usize;
@@ -809,6 +719,46 @@ pub(crate) fn execute_op(
             };
             frame.set_var(depth, slot, next);
         }
+        Op::AddVarsToInt32Store {
+            dst_depth,
+            dst_slot,
+            left_depth,
+            left_slot,
+            right_depth,
+            right_slot,
+        } => {
+            add_vars_to_int32_store(
+                realm,
+                frame,
+                dst_depth,
+                dst_slot,
+                left_depth,
+                left_slot,
+                right_depth,
+                right_slot,
+                true,
+            )?;
+        }
+        Op::AddVarsToInt32StoreDiscard {
+            dst_depth,
+            dst_slot,
+            left_depth,
+            left_slot,
+            right_depth,
+            right_slot,
+        } => {
+            add_vars_to_int32_store(
+                realm,
+                frame,
+                dst_depth,
+                dst_slot,
+                left_depth,
+                left_slot,
+                right_depth,
+                right_slot,
+                false,
+            )?;
+        }
         Op::AddVar {
             dst_depth,
             dst_slot,
@@ -865,6 +815,22 @@ pub(crate) fn execute_op(
             frame.stack.push(value);
         }
         Op::AddVarConst { depth, slot, value } => {
+            if let Some(index) = frame.local_index(depth, slot)
+                && let Some(Constant::Int(right)) = frame.definition.constants.get(value as usize)
+            {
+                debug_assert!(index < frame.locals.len());
+                // SAFETY: `local_index` validated the slot.
+                if let JsValue::Int(left) = unsafe { frame.locals.get_unchecked(index) } {
+                    let sum = *left as i64 + *right as i64;
+                    let result = if (i32::MIN as i64..=i32::MAX as i64).contains(&sum) {
+                        JsValue::Int(sum as i32)
+                    } else {
+                        JsValue::Float(sum as f64)
+                    };
+                    frame.stack.push(result);
+                    return Ok(Step::Continue);
+                }
+            }
             let left = frame.get_var(depth, slot);
             let right = constant_value(realm, &frame.definition, value, frame.env.as_ref())?;
             let result = match add_ints(&left, &right) {
@@ -890,6 +856,47 @@ pub(crate) fn execute_op(
             slot,
             value,
         } => {
+            if let Some(index) = frame.local_index(depth, slot)
+                && let Some(Constant::Int(right)) = frame.definition.constants.get(value as usize)
+            {
+                debug_assert!(index < frame.locals.len());
+                // SAFETY: `local_index` validated the slot.
+                if let JsValue::Int(left) = unsafe { frame.locals.get_unchecked(index) } {
+                    let left = *left;
+                    let right = *right;
+                    let result = match op {
+                        BinaryKind::Add => {
+                            let sum = left as i64 + right as i64;
+                            if (i32::MIN as i64..=i32::MAX as i64).contains(&sum) {
+                                Some(JsValue::Int(sum as i32))
+                            } else {
+                                Some(JsValue::Float(sum as f64))
+                            }
+                        }
+                        BinaryKind::Sub => {
+                            let difference = left as i64 - right as i64;
+                            if (i32::MIN as i64..=i32::MAX as i64).contains(&difference) {
+                                Some(JsValue::Int(difference as i32))
+                            } else {
+                                Some(JsValue::Float(difference as f64))
+                            }
+                        }
+                        BinaryKind::Mul => {
+                            let product = left as i64 * right as i64;
+                            if (i32::MIN as i64..=i32::MAX as i64).contains(&product) {
+                                Some(JsValue::Int(product as i32))
+                            } else {
+                                Some(JsValue::Float(product as f64))
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(result) = result {
+                        frame.stack.push(result);
+                        return Ok(Step::Continue);
+                    }
+                }
+            }
             let left = frame.get_var(depth, slot);
             let right = constant_value(realm, &frame.definition, value, frame.env.as_ref())?;
             frame.stack.push(binary_values(realm, left, right, op)?);
@@ -930,6 +937,12 @@ pub(crate) fn execute_op(
             let right = frame.get_var(src_depth, src_slot);
             let value = binary_values(realm, left, right, op)?;
             frame.set_var(dst_depth, dst_slot, value);
+        }
+        Op::BinaryVarFromStackDiscard { op, depth, slot } => {
+            let right = pop(&mut frame.stack)?;
+            let left = pop(&mut frame.stack)?;
+            let value = binary_values(realm, left, right, op)?;
+            frame.set_var(depth, slot, value);
         }
         Op::CompareVarConst {
             op,
@@ -997,14 +1010,18 @@ pub(crate) fn execute_op(
             delta,
             target,
         } => {
-            if let Some(index) = frame.local_index(depth, slot)
-                && let Some(JsValue::Int(current)) = frame.locals.get(index)
-            {
-                let current = *current;
-                if let Some(next) = current.checked_add(delta as i32) {
-                    frame.locals[index] = JsValue::Int(next);
-                    *pc = target as usize;
-                    return Ok(Step::Continue);
+            if let Some(index) = frame.local_index(depth, slot) {
+                debug_assert!(index < frame.locals.len());
+                // SAFETY: `local_index` validated the slot.
+                unsafe {
+                    if let JsValue::Int(current) = frame.locals.get_unchecked(index) {
+                        let current = *current;
+                        if let Some(next) = current.checked_add(delta as i32) {
+                            *frame.locals.get_unchecked_mut(index) = JsValue::Int(next);
+                            *pc = target as usize;
+                            return Ok(Step::Continue);
+                        }
+                    }
                 }
             }
             let value = frame.get_var(depth, slot);
@@ -1030,17 +1047,24 @@ pub(crate) fn execute_op(
             if let (Some(index), Some(limit_index)) = (
                 frame.local_index(depth, slot),
                 frame.local_index(limit_depth, limit_slot),
-            ) && let (Some(JsValue::Int(current)), Some(JsValue::Int(limit))) =
-                (frame.locals.get(index), frame.locals.get(limit_index))
-            {
-                let current = *current;
-                let limit = *limit;
-                if let Some(next) = current.checked_add(delta as i32) {
-                    frame.locals[index] = JsValue::Int(next);
-                    if compare_ints(next, limit, op) {
-                        *pc = body as usize;
+            ) {
+                debug_assert!(index < frame.locals.len() && limit_index < frame.locals.len());
+                // SAFETY: both indices come from the validated scope layout.
+                unsafe {
+                    if let (JsValue::Int(current), JsValue::Int(limit)) = (
+                        frame.locals.get_unchecked(index),
+                        frame.locals.get_unchecked(limit_index),
+                    ) {
+                        let current = *current;
+                        let limit = *limit;
+                        if let Some(next) = current.checked_add(delta as i32) {
+                            *frame.locals.get_unchecked_mut(index) = JsValue::Int(next);
+                            if compare_ints(next, limit, op) {
+                                *pc = body as usize;
+                            }
+                            return Ok(Step::Continue);
+                        }
                     }
-                    return Ok(Step::Continue);
                 }
             }
             let value = frame.get_var(depth, slot);
@@ -1070,16 +1094,21 @@ pub(crate) fn execute_op(
             op,
             body,
         } => {
-            if let Some(index) = frame.local_index(depth, slot)
-                && let Some(JsValue::Int(current)) = frame.locals.get(index)
-            {
-                let current = *current;
-                if let Some(next) = current.checked_add(delta as i32) {
-                    frame.locals[index] = JsValue::Int(next);
-                    if compare_ints(next, value, op) {
-                        *pc = body as usize;
+            if let Some(index) = frame.local_index(depth, slot) {
+                debug_assert!(index < frame.locals.len());
+                // SAFETY: `local_index` validated the slot against the
+                // frame's scope layout, which mirrors `locals`.
+                unsafe {
+                    if let JsValue::Int(current) = frame.locals.get_unchecked(index) {
+                        let current = *current;
+                        if let Some(next) = current.checked_add(delta as i32) {
+                            *frame.locals.get_unchecked_mut(index) = JsValue::Int(next);
+                            if compare_ints(next, value, op) {
+                                *pc = body as usize;
+                            }
+                            return Ok(Step::Continue);
+                        }
                     }
-                    return Ok(Step::Continue);
                 }
             }
             let current = frame.get_var(depth, slot);
@@ -1386,9 +1415,7 @@ pub(crate) fn execute_op(
 
             let offset = frame.locals.len();
             frame.locals.resize(offset + size, JsValue::Undefined);
-            frame.local_frames.push((offset, size));
-            frame.local_offset = offset;
-            frame.local_size = size;
+            frame.push_local_frame(offset, size);
             // Captured bindings of this scope live in a parallel environment
             // frame; flat storage still serves the uncaptured ones.
             if let Some(parent) = frame.env.clone() {
@@ -1399,18 +1426,8 @@ pub(crate) fn execute_op(
             if frame.local_frames.len() <= 1 {
                 return Err(realm.type_error("Environment underflow"));
             }
-            let (offset, _) = frame.local_frames.pop().unwrap();
+            let (offset, _) = frame.pop_local_frame().unwrap();
             frame.locals.truncate(offset);
-            match frame.local_frames.last() {
-                Some((offset, size)) => {
-                    frame.local_offset = *offset;
-                    frame.local_size = *size;
-                }
-                None => {
-                    frame.local_offset = 0;
-                    frame.local_size = 0;
-                }
-            }
             if let Some(env) = &frame.env
                 && let Some(parent) = env.parent.clone()
             {
@@ -1421,39 +1438,33 @@ pub(crate) fn execute_op(
             let size = size as usize;
             let offset = frame.locals.len();
             frame.locals.resize(offset + size, JsValue::Undefined);
-            frame.local_frames.push((offset, size));
-            frame.local_offset = offset;
-            frame.local_size = size;
+            frame.push_local_frame(offset, size);
         }
         Op::PopScope => {
             if frame.local_frames.len() <= 1 {
                 return Err(realm.type_error("Environment underflow"));
             }
-            let (offset, _) = frame.local_frames.pop().unwrap();
+            let (offset, _) = frame.pop_local_frame().unwrap();
             frame.locals.truncate(offset);
-            match frame.local_frames.last() {
-                Some((offset, size)) => {
-                    frame.local_offset = *offset;
-                    frame.local_size = *size;
-                }
-                None => {
-                    frame.local_offset = 0;
-                    frame.local_size = 0;
-                }
-            }
         }
         Op::Closure(index) => {
-            // A function that creates closures only has an environment when
-            // one of them captures its bindings; otherwise an empty root
-            // environment stands in (QuickJS passes `var_refs` the same way).
-            let env = frame.env.clone().unwrap_or_else(|| Env::new(0, None));
-            let value = closure_value(
-                realm,
-                &frame.definition,
-                index,
-                &env,
-                frame.this_value(realm),
-            )?;
+            let definition = match frame.definition.constants.get(index as usize) {
+                Some(Constant::Function(definition)) => definition,
+                _ => return Err(realm.type_error("Invalid closure constant")),
+            };
+            // The closure only keeps an environment when its body can capture
+            // bindings; uncaptured closures avoid allocating an empty frame.
+            let env = if definition.use_env {
+                frame.env.clone()
+            } else {
+                None
+            };
+            let this = if definition.is_arrow {
+                Some(frame.this_value(realm))
+            } else {
+                None
+            };
+            let value = realm.make_closure(definition.clone(), env, this);
             frame.stack.push(value);
         }
         Op::TryStart(catch_pc) => {
@@ -1621,6 +1632,193 @@ pub(crate) fn execute_op(
         }
     }
     Ok(Step::Continue)
+}
+
+#[inline(never)]
+fn set_var_prop_const(
+    realm: &mut Realm,
+    frame: &Frame,
+    depth: u16,
+    slot: u16,
+    key: u32,
+    cache: u32,
+    value: &JsValue,
+) -> JsResult<()> {
+    if let Some(object) = frame.get_var_ref(depth, slot) {
+        match frame.definition.prop_caches.get(cache as usize) {
+            Some(prop_cache) => super::property::cached_set_const(
+                realm,
+                object,
+                &frame.definition,
+                key,
+                value,
+                prop_cache,
+            ),
+            None => set_value_property(realm, object, &PropKey::from(""), value.clone(), true),
+        }
+    } else {
+        let object = frame.get_var(depth, slot);
+        match frame.definition.prop_caches.get(cache as usize) {
+            Some(prop_cache) => super::property::cached_set_const(
+                realm,
+                &object,
+                &frame.definition,
+                key,
+                value,
+                prop_cache,
+            ),
+            None => set_value_property(realm, &object, &PropKey::from(""), value.clone(), true),
+        }
+    }
+}
+
+#[inline(never)]
+fn set_this_prop_const(
+    realm: &mut Realm,
+    frame: &Frame,
+    key: u32,
+    cache: u32,
+    value: &JsValue,
+) -> JsResult<()> {
+    if frame.global_this {
+        let object = JsValue::Object(realm.global.clone());
+        match frame.definition.prop_caches.get(cache as usize) {
+            Some(prop_cache) => super::property::cached_set_const(
+                realm,
+                &object,
+                &frame.definition,
+                key,
+                value,
+                prop_cache,
+            ),
+            None => set_value_property(realm, &object, &PropKey::from(""), value.clone(), true),
+        }
+    } else {
+        match frame.definition.prop_caches.get(cache as usize) {
+            Some(prop_cache) => super::property::cached_set_const(
+                realm,
+                &frame.this,
+                &frame.definition,
+                key,
+                value,
+                prop_cache,
+            ),
+            None => set_value_property(
+                realm,
+                &frame.this,
+                &PropKey::from(""),
+                value.clone(),
+                true,
+            ),
+        }
+    }
+}
+
+#[inline(never)]
+fn set_prop_const(
+    realm: &mut Realm,
+    frame: &Frame,
+    object: &JsValue,
+    key: u32,
+    cache: u32,
+    value: &JsValue,
+) -> JsResult<()> {
+    match frame.definition.prop_caches.get(cache as usize) {
+        Some(prop_cache) => super::property::cached_set_const(
+            realm,
+            object,
+            &frame.definition,
+            key,
+            value,
+            prop_cache,
+        ),
+        None => {
+            let key = property_key_from_constant(&frame.definition, key)?;
+            set_value_property(realm, object, &key, value.clone(), true)
+        }
+    }
+}
+
+#[inline(never)]
+fn new_object_from(
+    realm: &mut Realm,
+    frame: &mut Frame,
+    template_index: u32,
+    count: u16,
+) -> JsResult<()> {
+    let count = count as usize;
+    if frame.stack.len() < count {
+        return Err(realm.type_error("Stack underflow"));
+    }
+    let start = frame.stack.len() - count;
+    let template = match frame.definition.constants.get(template_index as usize) {
+        Some(Constant::ObjectTemplate(template)) => template,
+        _ => return Err(realm.type_error("Invalid object template")),
+    };
+    let shape = template.shape.clone();
+    let mut props = crate::object::PropertyList::with_capacity(template.props.len());
+    for (index, property) in template.props.iter().enumerate() {
+        let value = std::mem::replace(&mut frame.stack[start + index], JsValue::Undefined);
+        props.push(property.with_data_value(value));
+    }
+    let data = ObjectData::from_literal(Some(realm.object_proto.clone()), shape, props);
+    let object = crate::gc::allocate_object(data);
+    frame.stack.truncate(start);
+    frame.stack.push(JsValue::Object(object));
+    Ok(())
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn add_vars_to_int32_store(
+    realm: &mut Realm,
+    frame: &mut Frame,
+    dst_depth: u16,
+    dst_slot: u16,
+    left_depth: u16,
+    left_slot: u16,
+    right_depth: u16,
+    right_slot: u16,
+    push: bool,
+) -> JsResult<()> {
+    if let (Some(dst), Some(left), Some(right)) = (
+        frame.local_index(dst_depth, dst_slot),
+        frame.local_index(left_depth, left_slot),
+        frame.local_index(right_depth, right_slot),
+    ) {
+        debug_assert!(dst < frame.locals.len() && left < frame.locals.len() && right < frame.locals.len());
+        // SAFETY: all three indices come from the frame's validated scope
+        // layout and therefore address initialized local slots.
+        unsafe {
+            if let (JsValue::Int(a), JsValue::Int(b)) = (
+                frame.locals.get_unchecked(left),
+                frame.locals.get_unchecked(right),
+            ) {
+                let result = JsValue::Int(a.wrapping_add(*b));
+                *frame.locals.get_unchecked_mut(dst) = result.clone();
+                if push {
+                    frame.stack.push(result);
+                }
+                return Ok(());
+            }
+        }
+    }
+    let left = frame.get_var(left_depth, left_slot);
+    let right = frame.get_var(right_depth, right_slot);
+    let sum = match add_ints(&left, &right) {
+        Some(value) => value,
+        None => super::add_values(realm, left, right)?,
+    };
+    let value = match sum {
+        JsValue::Int(value) => value,
+        value => int32_value(realm, value)?,
+    };
+    let result = JsValue::Int(value);
+    frame.set_var(dst_depth, dst_slot, result.clone());
+    if push {
+        frame.stack.push(result);
+    }
+    Ok(())
 }
 
 /// Evaluate one generic local binary operation. The opcode is fixed per
@@ -1840,15 +2038,22 @@ fn compare_op(
 
 #[inline(always)]
 pub(crate) fn pop(stack: &mut ValueStack) -> JsResult<JsValue> {
-    stack
-        .pop()
-        .ok_or_else(|| JsValue::string("InternalError: stack underflow"))
+    let len = stack.len();
+    debug_assert!(len > 0, "stack underflow");
+    // SAFETY: compiled bytecode is stack balanced; the debug assertion
+    // catches malformed internal bytecode in checked builds.
+    unsafe {
+        let slot = stack.as_mut_ptr().add(len - 1);
+        stack.set_len(len - 1);
+        Ok(slot.read())
+    }
 }
 
+#[inline(always)]
 pub(crate) fn peek(stack: &[JsValue]) -> JsResult<&JsValue> {
-    stack
-        .last()
-        .ok_or_else(|| JsValue::string("InternalError: stack underflow"))
+    debug_assert!(!stack.is_empty(), "stack underflow");
+    // SAFETY: the bytecode stack is balanced; see `pop`.
+    Ok(unsafe { stack.get_unchecked(stack.len() - 1) })
 }
 
 #[inline(always)]
@@ -1860,12 +2065,18 @@ fn pop_arguments(stack: &mut ValueStack, count: usize) -> JsResult<ArgumentStack
     if count == 0 {
         return Ok(ArgumentStack::new());
     }
-    let mut values = ArgumentStack::with_capacity(count);
-    for _ in 0..count {
-        values.push(stack.pop().unwrap_or(JsValue::Undefined));
+    let start = len - count;
+    // SAFETY: `start..len` were validated above and are moved into the
+    // argument buffer without cloning.
+    unsafe {
+        let base = stack.as_mut_ptr().add(start);
+        let mut values = ArgumentStack::with_capacity(count);
+        for index in 0..count {
+            values.push(base.add(index).read());
+        }
+        stack.set_len(start);
+        Ok(values)
     }
-    values.reverse();
-    Ok(values)
 }
 
 fn pop_array(stack: &mut ValueStack) -> JsResult<Vec<JsValue>> {
@@ -1907,12 +2118,14 @@ fn constant_value_slow(
     env: Option<&EnvRef>,
 ) -> JsResult<JsValue> {
     match constant {
-        Constant::Function(function) => Ok(realm.make_js_function(
-            function.clone(),
-            env.expect("function constant requires an environment")
-                .clone(),
-            None,
-        )),
+        Constant::Function(function) => {
+            let env = if function.use_env {
+                env.cloned()
+            } else {
+                None
+            };
+            Ok(realm.make_closure(function.clone(), env, None))
+        }
         Constant::Class(class) => {
             let value = create_class(
                 realm,
@@ -1924,6 +2137,9 @@ fn constant_value_slow(
         }
         Constant::Strings(_) => Err(JsValue::string(
             "InternalError: invalid string-array constant",
+        )),
+        Constant::ObjectTemplate(_) => Err(JsValue::string(
+            "InternalError: invalid object template constant",
         )),
         Constant::Regex { source, flags } => {
             let regex =
@@ -1945,21 +2161,3 @@ fn constant_value_slow(
     }
 }
 
-fn closure_value(
-    realm: &mut Realm,
-    _definition: &FunctionDef,
-    index: u32,
-    env: &EnvRef,
-    this: JsValue,
-) -> JsResult<JsValue> {
-    let definition = _definition
-        .constants
-        .get(index as usize)
-        .ok_or_else(|| realm.type_error("Invalid closure constant"))?;
-    match definition {
-        Constant::Function(function) => {
-            Ok(realm.make_js_function(function.clone(), env.clone(), Some(this)))
-        }
-        _ => Err(realm.type_error("Invalid closure constant")),
-    }
-}

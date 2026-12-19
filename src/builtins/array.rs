@@ -93,21 +93,28 @@ fn of(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsV
 }
 
 fn push(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
-    let object = array_object(realm, this)?;
-    // Dense arrays append in place, like QuickJS' `add_fast_array_element`
-    // (quickjs.c:10479); only non-array receivers fall back to the generic
-    // property path.
-    {
-        let reference = object.to_ref();
-        let mut data = reference.borrow_mut();
-        if let crate::object::ObjectKind::Array(array) = &mut data.kind {
-            for argument in arguments {
-                array.items.push(Some(argument.clone()));
+    if let JsValue::Object(reference) = this {
+        // Dense arrays append in place, like QuickJS' `add_fast_array_element`
+        // (quickjs.c:10479). Cloning arguments only bumps GC refcounts and
+        // growing the element vector cannot trigger a JS collection, so the
+        // hot path skips the generic borrow guard and receiver wrapper.
+        let length = reference.with_mut_unchecked(|data| {
+            if let crate::object::ObjectKind::Array(array) = &mut data.kind {
+                array.items.reserve(arguments.len());
+                for argument in arguments {
+                    array.items.push(Some(argument.clone()));
+                }
+                array.length = array.items.len();
+                Some(array.length)
+            } else {
+                None
             }
-            array.length = array.items.len();
-            return Ok(JsValue::number(array.length as f64));
+        });
+        if let Some(length) = length {
+            return Ok(JsValue::number(length as f64));
         }
     }
+    let object = array_object(realm, this)?;
     let mut items = array_items(realm, &object)?;
     items.extend_from_slice(arguments);
     let length = items.len();

@@ -283,17 +283,24 @@ impl Compiler<'_> {
         self.compile_statement(statement)
     }
 
+    pub(super) fn compile_block_statements(
+        &mut self,
+        statements: ListId,
+    ) -> Result<(), ParseError> {
+        self.hoist_functions(statements, false)?;
+        for statement in self.list(statements) {
+            if matches!(self.stmt_kind(*statement), StmtKind::Function(_)) {
+                continue;
+            }
+            self.compile_statement(*statement)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn compile_block(&mut self, statements: ListId) -> Result<(), ParseError> {
         let names = collect_direct_bindings(self.ast, statements);
         if names.is_empty() {
-            self.hoist_functions(statements, false)?;
-            for statement in self.list(statements) {
-                if matches!(self.stmt_kind(*statement), StmtKind::Function(_)) {
-                    continue;
-                }
-                self.compile_statement(*statement)?;
-            }
-            return Ok(());
+            return self.compile_block_statements(statements);
         }
         let mut frame = self.scope_frame();
         for name in &names {
@@ -310,13 +317,7 @@ impl Compiler<'_> {
         } else {
             self.emit(Op::PushScope(size));
         }
-        self.hoist_functions(statements, false)?;
-        for statement in self.list(statements) {
-            if matches!(self.stmt_kind(*statement), StmtKind::Function(_)) {
-                continue;
-            }
-            self.compile_statement(*statement)?;
-        }
+        self.compile_block_statements(statements)?;
         if has_captured {
             self.emit(Op::PopEnv);
         } else {
@@ -591,6 +592,7 @@ impl Compiler<'_> {
                 // No closure can observe the loop variables: keep them in a
                 // flat lexical scope instead of materializing a fresh
                 // environment per iteration.
+                let outer_depth = self.local_frames.len();
                 let mut frame = self.scope_frame();
                 for name in &names {
                     frame.declare(name);
@@ -599,6 +601,37 @@ impl Compiler<'_> {
                 self.local_frames.push(frame);
                 self.emit(Op::PushScope(size));
                 self.compile_var_declaration(declaration)?;
+                // An uncaptured block body scope can be hoisted around the
+                // whole loop: its slots are rewritten on every iteration and
+                // cannot be observed across iterations, so two scope opcodes
+                // disappear from the hot loop.
+                let hoisted_body = match self.stmt_kind(body) {
+                    StmtKind::Block(statements) => {
+                        let block_names = collect_direct_bindings(self.ast, statements);
+                        if block_names.is_empty() {
+                            None
+                        } else {
+                            let mut block_frame = self.scope_frame();
+                            for name in &block_names {
+                                block_frame.declare(name);
+                            }
+                            let captured = block_names
+                                .iter()
+                                .any(|name| block_frame.captured_names.contains(name));
+                            if captured {
+                                None
+                            } else {
+                                let body_size = block_frame.size;
+                                self.local_frames.push(block_frame);
+                                self.emit(Op::PushScope(body_size));
+                                Some(statements)
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let hidden = usize::from(hoisted_body.is_some());
+                self.hidden_scopes += hidden;
                 let start = self.position();
                 let end_jump = if let Some(test) = test {
                     Some(self.emit_test_jump(test, false)?)
@@ -607,10 +640,11 @@ impl Compiler<'_> {
                 };
                 let body_start = self.position();
                 let next_plan = self.for_next_plan(test, update);
+                self.hidden_scopes -= hidden;
                 let label = self.pending_label.take();
                 let break_context = BreakContext {
                     label: label.clone(),
-                    env_depth: self.local_frames.len() - 1,
+                    env_depth: outer_depth,
                     stack_cleanup: 0,
                     try_depth: self.try_depth,
                     jumps: Vec::new(),
@@ -627,8 +661,13 @@ impl Compiler<'_> {
                 };
                 self.breakables.push(break_context);
                 self.loops.push(loop_context);
-                self.compile_statement(body)?;
+                if let Some(statements) = hoisted_body {
+                    self.compile_block_statements(statements)?;
+                } else {
+                    self.compile_statement(body)?;
+                }
                 let continue_target = self.position();
+                self.hidden_scopes += hidden;
                 let mut jumped = false;
                 if let Some(plan) = next_plan {
                     match plan.limit {
@@ -677,9 +716,14 @@ impl Compiler<'_> {
                     }
                     self.emit(Op::Jump(start as u32));
                 }
+                self.hidden_scopes -= hidden;
                 let loop_context = self.loops.pop().unwrap();
                 let break_context = self.breakables.pop().unwrap();
                 let pop_pc = self.position();
+                if hoisted_body.is_some() {
+                    self.local_frames.pop();
+                    self.emit(Op::PopScope);
+                }
                 self.emit(Op::PopScope);
                 let end = self.position();
                 if let Some(jump) = end_jump {

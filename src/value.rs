@@ -261,7 +261,7 @@ impl JsValue {
         Self::String(value.into())
     }
 
-    pub fn from_function(function: Rc<crate::object::JsFunction>) -> Self {
+    pub fn from_function(function: crate::object::FunctionRef) -> Self {
         Self::Object(Gc::new(GcRefCell::new(ObjectData::new_function(
             function, None,
         ))))
@@ -282,7 +282,7 @@ impl JsValue {
             has_super: false,
             prototype: GcRefCell::new(None),
         };
-        Self::from_function(Rc::new(function))
+        Self::from_function(crate::object::FunctionRef::new(function))
     }
 }
 

@@ -456,12 +456,15 @@ impl Compiler<'_> {
                         _ => unreachable!(),
                     }
                 }
-                let keys = self.add_constant(Constant::Strings(Rc::from(keys)));
-                let cache = self.add_prop_cache();
+                let prop_keys: Vec<crate::object::PropKey> = keys
+                    .iter()
+                    .map(|key| crate::object::key_from_string(key.clone()))
+                    .collect();
+                let template = Rc::new(crate::object::LiteralTemplate::new(&prop_keys));
+                let template = self.add_constant(Constant::ObjectTemplate(template));
                 self.emit(Op::NewObjectFrom {
-                    keys,
+                    template,
                     count: properties.len() as u16,
-                    cache,
                 });
                 return Ok(());
             }
@@ -1273,6 +1276,44 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// Match `(a + b) | 0` where both operands resolve to variables; the
+    /// baseline loop idiom is then emitted as a single fused instruction.
+    fn resolve_add_to_int32(&mut self, expression: ExprId) -> Option<(VarRef, VarRef)> {
+        let ExprKind::Binary {
+            op: BinaryOp::BitOr,
+            left,
+            right,
+        } = self.expr_kind(expression)
+        else {
+            return None;
+        };
+        if !matches!(
+            self.expr_kind(right),
+            ExprKind::Literal(Literal::Number(value)) if value == 0.0 && !value.is_sign_negative()
+        ) {
+            return None;
+        }
+        let ExprKind::Binary {
+            op: BinaryOp::Add,
+            left: add_left,
+            right: add_right,
+        } = self.expr_kind(left)
+        else {
+            return None;
+        };
+        let ExprKind::Ident(left_name) = self.expr_kind(add_left) else {
+            return None;
+        };
+        let ExprKind::Ident(right_name) = self.expr_kind(add_right) else {
+            return None;
+        };
+        let left_name = self.text(left_name);
+        let right_name = self.text(right_name);
+        let left = self.resolve(left_name)?;
+        let right = self.resolve(right_name)?;
+        Some((left, right))
+    }
+
     pub(super) fn compile_assignment(
         &mut self,
         op: AssignOp,
@@ -1285,6 +1326,19 @@ impl Compiler<'_> {
                 let reference = self.resolve(name);
                 let value_kind = self.expr_kind(value);
                 if op == AssignOp::Assign {
+                    if let Some(dst) = reference
+                        && let Some((left, right)) = self.resolve_add_to_int32(value)
+                    {
+                        self.emit(Op::AddVarsToInt32Store {
+                            dst_depth: dst.depth,
+                            dst_slot: dst.slot,
+                            left_depth: left.depth,
+                            left_slot: left.slot,
+                            right_depth: right.depth,
+                            right_slot: right.slot,
+                        });
+                        return Ok(());
+                    }
                     self.compile_expr(value)?;
                     self.emit(Op::Dup);
                     self.store_ident(name, BindingMode::Auto);
@@ -1600,8 +1654,89 @@ impl Compiler<'_> {
                 value,
             } => {
                 if let ExprKind::Ident(name) = self.expr_kind(target) {
+                    let name = self.text(name);
+                    if let Some(dst) = self.resolve(name)
+                        && let Some((left, right)) = self.resolve_add_to_int32(value)
+                    {
+                        self.emit(Op::AddVarsToInt32StoreDiscard {
+                            dst_depth: dst.depth,
+                            dst_slot: dst.slot,
+                            left_depth: left.depth,
+                            left_slot: left.slot,
+                            right_depth: right.depth,
+                            right_slot: right.slot,
+                        });
+                        return Ok(true);
+                    }
                     self.compile_expr(value)?;
-                    self.store_ident(self.text(name), BindingMode::Auto);
+                    self.store_ident(name, BindingMode::Auto);
+                    return Ok(true);
+                }
+                if let ExprKind::Member {
+                    object,
+                    property,
+                    optional: false,
+                } = self.expr_kind(target)
+                {
+                    if let MemberProperty::Computed(index) = property
+                        && let ExprKind::Ident(object_name) = self.expr_kind(object)
+                        && let ExprKind::Ident(index_name) = self.expr_kind(index)
+                        && expr_is_stable(self.ast, value)
+                        && let Some(object_ref) = self.resolve(self.text(object_name))
+                        && let Some(index_ref) = self.resolve(self.text(index_name))
+                    {
+                        self.compile_expr(value)?;
+                        self.emit(Op::SetIndexVarDiscard {
+                            object_depth: object_ref.depth,
+                            object_slot: object_ref.slot,
+                            index_depth: index_ref.depth,
+                            index_slot: index_ref.slot,
+                        });
+                        return Ok(true);
+                    }
+                    if let MemberProperty::Ident(name) = property
+                        && expr_is_stable(self.ast, value)
+                    {
+                        let name = self.text(name);
+                        match self.expr_kind(object) {
+                            ExprKind::Ident(object_name) => {
+                                if let Some(reference) = self.resolve(self.text(object_name)) {
+                                    self.compile_expr(value)?;
+                                    let key = self.string_constant(name);
+                                    let cache = self.add_prop_cache();
+                                    self.emit(Op::SetVarPropConstDiscard {
+                                        depth: reference.depth,
+                                        slot: reference.slot,
+                                        key,
+                                        cache,
+                                    });
+                                    return Ok(true);
+                                }
+                            }
+                            ExprKind::This => {
+                                self.compile_expr(value)?;
+                                let key = self.string_constant(name);
+                                let cache = self.add_prop_cache();
+                                self.emit(Op::SetThisPropConstDiscard { key, cache });
+                                return Ok(true);
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.compile_expr(object)?;
+                    match property {
+                        MemberProperty::Ident(name) => {
+                            self.compile_expr(value)?;
+                            let key = self.string_constant(self.text(name));
+                            let cache = self.add_prop_cache();
+                            self.emit(Op::SetPropConstDiscard { key, cache });
+                        }
+                        MemberProperty::Computed(_) => {
+                            self.compile_member_key(property)?;
+                            self.compile_expr(value)?;
+                            self.emit(Op::SetPropKeep);
+                        }
+                    }
                     return Ok(true);
                 }
                 Ok(false)
@@ -1626,7 +1761,19 @@ impl Compiler<'_> {
                     });
                     return Ok(true);
                 }
-                Ok(false)
+                let Some(dst) = self.resolve(self.text(dst)) else {
+                    return Ok(false);
+                };
+                // General `dst += expr;`: read the old value before the RHS,
+                // then combine and store without materializing the result.
+                self.emit_get(dst.depth, dst.slot);
+                self.compile_expr(value)?;
+                self.emit(Op::BinaryVarFromStackDiscard {
+                    op: BinaryKind::Add,
+                    depth: dst.depth,
+                    slot: dst.slot,
+                });
+                Ok(true)
             }
             ExprKind::Assign { op, target, value } => {
                 let ExprKind::Ident(dst) = self.expr_kind(target) else {
@@ -1659,6 +1806,16 @@ impl Compiler<'_> {
                         self.emit(Op::Pop);
                         return Ok(true);
                     }
+                    // General `dst op= expr;`: read the old value before the
+                    // RHS, then combine and store in one dispatch.
+                    self.emit_get(dst.depth, dst.slot);
+                    self.compile_expr(value)?;
+                    self.emit(Op::BinaryVarFromStackDiscard {
+                        op: kind,
+                        depth: dst.depth,
+                        slot: dst.slot,
+                    });
+                    return Ok(true);
                 }
                 Ok(false)
             }

@@ -101,44 +101,70 @@ pub(crate) fn cached_get_const(
     index: u32,
     cache: &std::cell::RefCell<PropCache>,
 ) -> JsResult<JsValue> {
+    if let JsValue::String(text) = object {
+        let entry = cache.borrow();
+        if let Some(PropKey::Str(name)) = &entry.key
+            && name.as_ref() == "length"
+        {
+            return Ok(JsValue::number(crate::object::utf16_len(text) as f64));
+        }
+    }
     if let JsValue::Object(object_ref) = object {
         {
-            let data = object_ref.borrow();
+            let data = object_ref.get_unchecked();
             let entry = cache.borrow();
             let shape = data.shape_id();
-            let slot = if let Some(slot) = entry.poly_own(shape) {
-                Some(slot)
-            } else if entry.valid && entry.own && entry.object_shape == shape {
+            let slot = if entry.valid && entry.own && entry.object_shape == shape {
                 Some(entry.index)
             } else {
-                None
+                entry.poly_own(shape)
             };
-            if let Some(slot) = slot
-                && let Some(property) = data.props.get(slot as usize)
-            {
-                if let Some(getter) = property.getter() {
-                    let getter = getter.clone();
-                    drop(entry);
-                    drop(data);
-                    return call_value(realm, getter, object.clone(), &[]);
+            if let Some(slot) = slot {
+                if let Some(property) = data.props.get(slot as usize)
+                    && !property.is_accessor()
+                {
+                    return Ok(property.value.clone());
                 }
-                return Ok(property.value.clone());
-            }
-            // Exotic own properties (`array.length`, typed-array metadata,
-            // boxed string characters) do not live in the shape; handle the
-            // common array length read without falling out of line.
-            if matches!(
-                &entry.key,
-                Some(PropKey::Str(name)) if name.as_ref() == "length"
-            ) {
-                match &data.kind {
-                    crate::object::ObjectKind::Array(array) => {
-                        return Ok(JsValue::number(array.length as f64));
+            } else {
+                // Prototype data properties (methods like
+                // Array.prototype.push) hit the same inline cache.
+                if entry.valid
+                    && !entry.own
+                    && entry.prototype_generation == crate::object::prototype_generation()
+                    && (entry.object_shape == shape || entry.poly_proto(shape))
+                    && entry.receiver_proto
+                        == data.prototype.as_ref().map(|proto| {
+                            proto.as_ref()
+                                as *const crate::gc::GcRefCell<crate::object::ObjectData>
+                                as usize
+                        })
+                    && let Some((value, getter)) = read_proto_holder(
+                        data,
+                        entry.holder_depth,
+                        entry.holder_shape,
+                        entry.index,
+                        None,
+                    )
+                    && getter.is_none()
+                {
+                    return Ok(value);
+                }
+                // Exotic own properties (`array.length`, typed-array metadata,
+                // boxed string characters) do not live in the shape; handle
+                // the common array length read inline.
+                if matches!(
+                    &entry.key,
+                    Some(PropKey::Str(name)) if name.as_ref() == "length"
+                ) {
+                    match &data.kind {
+                        crate::object::ObjectKind::Array(array) => {
+                            return Ok(JsValue::number(array.length as f64));
+                        }
+                        crate::object::ObjectKind::TypedArray(array) => {
+                            return Ok(JsValue::number(array.length as f64));
+                        }
+                        _ => {}
                     }
-                    crate::object::ObjectKind::TypedArray(array) => {
-                        return Ok(JsValue::number(array.length as f64));
-                    }
-                    _ => {}
                 }
             }
         }
@@ -250,33 +276,32 @@ pub(crate) fn cached_set_const(
     cache: &std::cell::RefCell<PropCache>,
 ) -> JsResult<()> {
     if let JsValue::Object(object_ref) = object {
-        let mut setter = None;
-        {
-            let mut data = object_ref.borrow_mut();
+        let result: Result<Option<JsValue>, ()> = object_ref.with_mut_unchecked(|data| {
             let entry = cache.borrow();
             let shape = data.shape_id();
-            let slot = if let Some(slot) = entry.poly_own(shape) {
-                Some(slot)
-            } else if entry.valid && entry.own && entry.object_shape == shape {
+            let slot = if entry.valid && entry.own && entry.object_shape == shape {
                 Some(entry.index)
             } else {
-                None
+                entry.poly_own(shape)
             };
-            if let Some(slot) = slot
-                && let Some(property) = data.props.get_mut(slot as usize)
-            {
-                if property.is_accessor() {
-                    setter = property.setter_owned();
-                } else {
-                    if property.writable() {
-                        property.value = value.clone();
-                    }
-                    return Ok(());
-                }
+            let Some(slot) = slot else {
+                return Err(());
+            };
+            let Some(property) = data.props.get_mut(slot as usize) else {
+                return Err(());
+            };
+            if property.is_accessor() {
+                return Err(());
             }
-        }
-        if let Some(setter) = setter {
-            call_value(realm, setter, object.clone(), std::slice::from_ref(value))?;
+            if !property.writable() {
+                return Ok(None);
+            }
+            Ok(Some(std::mem::replace(&mut property.value, value.clone())))
+        });
+        if let Ok(old) = result {
+            // Release the previous value after the cell is writable again:
+            // its destructor may release GC cells and trigger a collection.
+            drop(old);
             return Ok(());
         }
     }
@@ -526,7 +551,9 @@ pub(crate) fn get_element_value(
     key: JsValue,
 ) -> JsResult<JsValue> {
     let fast = match (object, &key) {
-        (JsValue::Object(object), JsValue::Int(index)) => object.borrow().get_index_value(*index),
+        (JsValue::Object(object), JsValue::Int(index)) => {
+            object.get_unchecked().get_index_value(*index)
+        }
         _ => None,
     };
     match fast {
@@ -654,7 +681,7 @@ pub(crate) fn cached_global_get(
     // the same slot layout, so a hit needs neither the name constant nor a
     // key comparison (QuickJS' global var cache does the same).
     {
-        let global = realm.global.borrow();
+        let global = realm.global.get_unchecked();
         let entry = cache.borrow();
         if entry.valid
             && entry.object_shape == global.shape_id()
@@ -741,7 +768,7 @@ fn read_proto_holder(
         index: u32,
         key: Option<&crate::object::PropKey>,
     ) -> Option<(JsValue, Option<JsValue>)> {
-        let data = cell.borrow();
+        let data = cell.get_unchecked();
         if depth == 0 {
             let key_matches =
                 key.is_none_or(|key| data.shape.keys.get(index as usize) == Some(key));

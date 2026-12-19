@@ -4,6 +4,7 @@
 //! provides in QuickJS: bound/native dispatch and bytecode invocation.
 //! `construct_value` mirrors `JS_CallConstructorInternal` (quickjs.c:21078)
 //! with receiver allocation like `JS_NewObjectFromShape` (quickjs.c:6136).
+#![allow(unsafe_code)]
 
 use crate::gc::{Gc, GcRefCell};
 use std::rc::Rc;
@@ -39,7 +40,7 @@ pub(crate) fn call_value_owned(
     // `JsFunction` handle at all.
     let (definition, parent_env, lexical_this) = {
         let data = match &callee {
-            JsValue::Object(object) => object.borrow(),
+            JsValue::Object(object) => object.get_unchecked(),
             _ => return Err(realm.type_error("Value is not a function")),
         };
         let ObjectKind::Function(function) = &data.kind else {
@@ -50,13 +51,17 @@ pub(crate) fn call_value_owned(
             let this = bound.this.clone();
             let mut combined: ArgumentStack = bound.arguments.iter().cloned().collect();
             combined.extend(arguments);
-            drop(data);
             return call_value_owned(realm, target, this, combined);
         }
         if let Some(native) = &function.native {
-            let native = native.clone();
-            drop(data);
-            return native(realm, &this, &arguments);
+            // The callee value stays alive for the duration of the native
+            // call, so the boxed callback cannot be freed while it runs; call
+            // through its pointer instead of cloning the `Rc` per invocation.
+            let callback = Rc::as_ptr(native);
+            // SAFETY: `callee` keeps the function object and its callback
+            // allocation alive until this call returns, and the immutable
+            // function payload cannot be replaced from JavaScript.
+            return unsafe { (*callback)(realm, &this, &arguments) };
         }
         if let Some(data_fn) = &function.native_data {
             let data_fn = data_fn.clone();
@@ -65,7 +70,6 @@ pub(crate) fn call_value_owned(
                 .as_ref()
                 .map(|data| data.borrow().clone())
                 .unwrap_or_default();
-            drop(data);
             return data_fn(realm, &this, &arguments, &function_data);
         }
         let definition = match &function.def {
@@ -88,7 +92,6 @@ pub(crate) fn call_value_owned(
             // path (quickjs.c:20871).
             let strict = definition.strict;
             let function = function.clone();
-            drop(data);
             let this = if this.is_nullish() && !strict {
                 JsValue::Object(realm.global.clone())
             } else {
@@ -103,8 +106,7 @@ pub(crate) fn call_value_owned(
         (definition, parent_env, lexical_this)
     };
     let env = if definition.own_env {
-        let parent = parent_env.unwrap_or_else(|| Env::new(0, None));
-        Some(Env::new(definition.env_size as usize, Some(parent)))
+        Some(Env::new(definition.env_size as usize, parent_env))
     } else if definition.use_env {
         // Only ancestor bindings are referenced: reuse the closure's
         // environment directly instead of allocating an empty frame.

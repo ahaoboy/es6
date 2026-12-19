@@ -28,22 +28,26 @@ The `intl` feature adds `Intl.DateTimeFormat` and
 It uses the system time zone and DST rules; the regular Date arithmetic remains
 the specification-defined UTC implementation.
 
-Release builds use fat LTO, one codegen unit and a PGO profile
-(`pgo.profdata`) on Windows. The profile path is in `.cargo/config.toml`; update
-it if the checkout moves. Regenerate the profile after substantial execution
-changes with an instrumented build (`-Cprofile-generate=...`) followed by
-`llvm-profdata merge`.
+Release builds use fat LTO and a single codegen unit.
 
 CLI options:
 
 ```text
-es6 [OPTIONS] [FILE]
+es6 [OPTIONS] [FILE] [ARGS]...
 
   -e, --eval <CODE>  Evaluate a source string instead of a file
   -q, --quiet        Do not print the result of a top-level expression
+  -m, --module       Evaluate the input as an ES module
+  -i, --interactive  Start a REPL after the script, or force REPL mode
+  -c, --check        Check syntax and compilation without executing
   -h, --help         Print help
   -V, --version      Print version
 ```
+
+With no `FILE` or `--eval`, piped stdin is evaluated as a script and an
+interactive terminal starts the REPL. `.mjs` files are evaluated as modules
+automatically, trailing arguments are exposed as `globalThis.scriptArgs`,
+and the REPL exits with `exit()` or Ctrl+C.
 
 ## Library
 

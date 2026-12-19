@@ -284,7 +284,7 @@ pub(crate) fn bound_function(
     name: &str,
     length: u32,
 ) -> JsValue {
-    let function = Rc::new(JsFunction {
+    let function = crate::object::FunctionRef::new(JsFunction {
         name: Rc::from(name),
         length,
         native: None,

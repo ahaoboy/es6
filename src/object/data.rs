@@ -1,10 +1,14 @@
 //! Exotic object payloads: arrays, typed arrays, dates, regexps,
 //! promises, maps and sets. Each corresponds to a `JS_CLASS_*` payload of
 //! QuickJS `JSObject` (quickjs.c:1125).
+#![allow(unsafe_code, unsafe_op_in_unsafe_fn)]
 
 use super::*;
 use indexmap::{IndexMap, IndexSet};
+use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::cell::Cell;
 use std::hash::Hash;
+use std::ptr::{self, NonNull};
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -213,6 +217,155 @@ impl JsFunction {
     }
 }
 
+/// Shared, reference-counted function payload. Function creation is one of
+/// the hottest allocation paths in the VM, so released boxes are pooled
+/// instead of going back through the system allocator on every closure.
+#[repr(C)]
+struct FunctionBox {
+    strong: Cell<u32>,
+    value: JsFunction,
+}
+
+const MAX_POOLED_FUNCTIONS: usize = 1 << 12;
+
+struct FunctionPool(std::cell::UnsafeCell<Vec<*mut FunctionBox>>);
+
+impl Drop for FunctionPool {
+    fn drop(&mut self) {
+        let entries = self.0.get_mut();
+        for entry in entries.drain(..) {
+            unsafe { dealloc(entry as *mut u8, Layout::new::<FunctionBox>()) };
+        }
+    }
+}
+
+thread_local! {
+    static FUNCTION_POOL: FunctionPool = const {
+        FunctionPool(std::cell::UnsafeCell::new(Vec::new()))
+    };
+}
+
+pub(crate) fn trim_function_pool() {
+    let _ = FUNCTION_POOL.try_with(|pool| unsafe {
+        let entries = &mut *pool.0.get();
+        for entry in entries.drain(..) {
+            dealloc(entry as *mut u8, Layout::new::<FunctionBox>());
+        }
+    });
+}
+
+pub struct FunctionRef(NonNull<FunctionBox>);
+
+impl FunctionRef {
+    #[inline]
+    pub fn new(value: JsFunction) -> Self {
+        let layout = Layout::new::<FunctionBox>();
+        let raw = FUNCTION_POOL
+            .try_with(|pool| unsafe {
+                let free = &mut *pool.0.get();
+                free.pop()
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                let raw = unsafe { alloc(layout) };
+                let Some(raw) = NonNull::new(raw.cast::<FunctionBox>()) else {
+                    handle_alloc_error(layout);
+                };
+                raw.as_ptr()
+            });
+        unsafe {
+            (*raw).strong.set(1);
+            ptr::write(ptr::addr_of_mut!((*raw).value), value);
+        }
+        Self(unsafe { NonNull::new_unchecked(raw) })
+    }
+
+    pub fn try_unwrap(this: Self) -> Result<JsFunction, Self> {
+        unsafe {
+            if this.0.as_ref().strong.get() != 1 {
+                return Err(this);
+            }
+        }
+        let ptr = this.0.as_ptr();
+        // The pool slot is released without dropping the moved-out payload.
+        std::mem::forget(this);
+        let value = unsafe { ptr::read(ptr::addr_of!((*ptr).value)) };
+        unsafe { recycle_function(ptr) };
+        Ok(value)
+    }
+}
+
+#[inline(always)]
+unsafe fn recycle_function(ptr: *mut FunctionBox) {
+    let recycled = FUNCTION_POOL
+        .try_with(|pool| unsafe {
+            let free = &mut *pool.0.get();
+            if free.len() < MAX_POOLED_FUNCTIONS {
+                free.push(ptr);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if !recycled {
+        unsafe { dealloc(ptr as *mut u8, Layout::new::<FunctionBox>()) };
+    }
+}
+
+impl Clone for FunctionRef {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        unsafe {
+            let strong = &(*self.0.as_ptr()).strong;
+            strong.set(strong.get() + 1);
+        }
+        Self(self.0)
+    }
+}
+
+impl Drop for FunctionRef {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe {
+            let ptr = self.0.as_ptr();
+            let strong = &(*ptr).strong;
+            let count = strong.get() - 1;
+            if count != 0 {
+                strong.set(count);
+                return;
+            }
+            drop_last_function(ptr);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn drop_last_function(ptr: *mut FunctionBox) {
+    unsafe {
+        ptr::drop_in_place(ptr::addr_of_mut!((*ptr).value));
+        recycle_function(ptr);
+    }
+}
+
+impl std::ops::Deref for FunctionRef {
+    type Target = JsFunction;
+
+    #[inline(always)]
+    fn deref(&self) -> &JsFunction {
+        unsafe { &(*self.0.as_ptr()).value }
+    }
+}
+
+impl AsRef<JsFunction> for FunctionRef {
+    #[inline(always)]
+    fn as_ref(&self) -> &JsFunction {
+        self
+    }
+}
+
 #[derive(Clone)]
 pub struct BoundFunction {
     pub target: JsValue,
@@ -329,7 +482,7 @@ pub type SetSet = IndexSet<MapKey, FxBuildHasher>;
 pub enum ObjectKind {
     Ordinary,
     Array(ArrayData),
-    Function(Rc<JsFunction>),
+    Function(FunctionRef),
     BoxedString(crate::string::JsString),
     BoxedNumber(f64),
     BoxedBool(bool),

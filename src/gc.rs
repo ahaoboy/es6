@@ -27,6 +27,7 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull, drop_in_place};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::object::ObjectData;
 use crate::value::{Env, JsValue};
@@ -40,6 +41,11 @@ pub(crate) const KIND_DATA: u8 = 3;
 
 /// QuickJS' initial `malloc_gc_threshold` (quickjs.c:2381).
 const INITIAL_THRESHOLD: usize = 256 * 1024;
+
+/// Number of heaps with a deferred collection. Keeping a global count lets
+/// the interpreter's per-call safe point reject the common idle case with a
+/// single relaxed atomic load instead of touching the thread-local heap.
+static PENDING_SAFE_POINTS: AtomicUsize = AtomicUsize::new(0);
 
 type Raw = *mut GcHeader;
 
@@ -59,16 +65,13 @@ pub struct GcHeader {
 }
 
 impl GcHeader {
-    #[inline]
-    fn new(kind: u8) -> Self {
-        Self {
-            prev: Cell::new(ptr::null_mut()),
-            next: Cell::new(ptr::null_mut()),
-            ref_count: Cell::new(1),
-            mark: Cell::new(0),
-            kind: Cell::new(kind),
-            _pad: [0; 2],
-        }
+    /// Initialize the header fields except the list links, which
+    /// `List::push_back` writes immediately afterwards.
+    #[inline(always)]
+    unsafe fn init(item: Raw, kind: u8) {
+        ptr::write(ptr::addr_of_mut!((*item).ref_count), Cell::new(1));
+        ptr::write(ptr::addr_of_mut!((*item).mark), Cell::new(0));
+        ptr::write(ptr::addr_of_mut!((*item).kind), Cell::new(kind));
     }
 
     #[inline(always)]
@@ -203,7 +206,7 @@ struct Heap {
     /// `tmp_obj_list`: objects whose references were all subtracted.
     temp: List,
     /// `gc_zero_ref_count_list` while reference counts are being released.
-    zero: Cell<Vec<Raw>>,
+    zero: UnsafeCell<Vec<Raw>>,
     /// Recycled fixed-size object allocations and small environment frames.
     free_objects: UnsafeCell<Vec<Raw>>,
     free_envs: [UnsafeCell<Vec<Raw>>; 8],
@@ -224,7 +227,7 @@ impl Heap {
         Self {
             objects: List::new(),
             temp: List::new(),
-            zero: Cell::new(Vec::new()),
+            zero: UnsafeCell::new(Vec::new()),
             free_objects: UnsafeCell::new(Vec::new()),
             free_envs: [
                 const { UnsafeCell::new(Vec::new()) },
@@ -375,9 +378,7 @@ unsafe fn dealloc_box(heap: *mut Heap, item: Raw, layout: Layout) {
 
 #[inline(always)]
 unsafe fn push_zero(heap: *mut Heap, item: Raw) {
-    let mut queue = (*heap).zero.take();
-    queue.push(item);
-    (*heap).zero.set(queue);
+    (*((*heap).zero.get())).push(item);
 }
 
 /// Release the reference of a dropped handle. `item` is left in a valid
@@ -413,19 +414,40 @@ unsafe fn release_last(item: Raw) {
 
 /// `free_zero_refcount`: free a chain of garbage breadth-first.
 unsafe fn free_zero_refcount(heap: *mut Heap, first: Raw) {
+    const OBJECT_LAYOUT: Layout = Layout::new::<GcBox<GcRefCell<ObjectData>>>();
+    const DATA_LAYOUT: Layout = Layout::new::<GcBox<GcRefCell<Vec<JsValue>>>>();
     (*heap).phase.set(Phase::DecRef);
-    push_zero(heap, first);
+    let mut item = first;
     loop {
-        let mut queue = (*heap).zero.take();
-        let Some(item) = queue.pop() else {
-            (*heap).zero.set(queue);
+        let kind = (*item).kind.get();
+        let (layout, env_slots) = match kind {
+            KIND_OBJECT => (OBJECT_LAYOUT, 0),
+            KIND_ENV => {
+                let env = &*(item.add(1) as *const Env);
+                let slots = env.len();
+                (env_layout(slots), slots)
+            }
+            _ => (DATA_LAYOUT, 0),
+        };
+        List::unlink(item);
+        drop_content(item);
+        (*heap).bytes.set((*heap).bytes.get() - layout.size());
+        let kind_index = kind as usize;
+        let live = (*heap).live[kind_index].get();
+        (*heap).live[kind_index].set(live.saturating_sub(1));
+        match kind {
+            KIND_OBJECT => recycle_object(heap, item),
+            KIND_ENV => recycle_env(heap, item, env_slots),
+            _ => dealloc(item as *mut u8, layout),
+        }
+        let next = {
+            let queue = &mut *(*heap).zero.get();
+            queue.pop()
+        };
+        let Some(next) = next else {
             break;
         };
-        (*heap).zero.set(queue);
-        List::unlink(item);
-        let layout = layout_of(item);
-        drop_content(item);
-        dealloc_box(heap, item, layout);
+        item = next;
     }
     (*heap).phase.set(Phase::None);
 }
@@ -457,15 +479,44 @@ unsafe impl GcType for GcRefCell<Vec<JsValue>> {
     const KIND: u8 = KIND_DATA;
 }
 
-/// A tracing visitor: applies one operation to every child header.
-pub struct Tracer<'a> {
-    visit: &'a mut dyn FnMut(Raw),
+#[derive(Clone, Copy)]
+enum TraceMode {
+    DecRef,
+    IncRef,
+    IncRefDying,
 }
 
-impl Tracer<'_> {
+/// A tracing visitor: applies one operation to every child header. The
+/// operation is encoded as a small enum instead of a boxed closure so the
+/// collector's hot child-walk has no indirect call per edge.
+pub struct Tracer<'a> {
+    heap: *mut Heap,
+    mode: TraceMode,
+    _marker: PhantomData<&'a mut Heap>,
+}
+
+impl<'a> Tracer<'a> {
     #[inline(always)]
+    unsafe fn new(heap: *mut Heap, mode: TraceMode) -> Self {
+        Self {
+            heap,
+            mode,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn visit(&mut self, child: Raw) {
-        (self.visit)(child);
+        unsafe {
+            match self.mode {
+                TraceMode::DecRef => decref_child(self.heap, child),
+                TraceMode::IncRef => incref_child(self.heap, child),
+                TraceMode::IncRefDying => {
+                    (*child).ref_count.set(GcHeader::ref_count(child) + 1);
+                }
+            }
+        }
     }
 }
 
@@ -568,7 +619,7 @@ impl<T: GcType> Gc<T> {
                 }
                 item
             };
-            ptr::write(item, GcHeader::new(T::KIND));
+            GcHeader::init(item, T::KIND);
             ptr::write(item.add(1) as *mut T, value);
             (*heap).objects.push_back(item);
             (*heap).bytes.set((*heap).bytes.get() + layout.size());
@@ -600,7 +651,7 @@ impl Gc<Env> {
                     item
                 }
             };
-            ptr::write(item, GcHeader::new(KIND_ENV));
+            GcHeader::init(item, KIND_ENV);
             let value = item.add(1) as *mut Env;
             ptr::write(
                 value,
@@ -708,6 +759,14 @@ pub(crate) fn allocate_object(data: ObjectData) -> crate::object::ObjRef {
     Gc::new(GcRefCell::new(data))
 }
 
+/// Next collection threshold: 1.5x the live heap, but always leave at least
+/// the initial amount of allocation headroom so small live heaps do not
+/// collect every few dozen temporary objects.
+#[inline(always)]
+fn next_gc_threshold(bytes: usize) -> usize {
+    bytes.saturating_add((bytes / 2).max(INITIAL_THRESHOLD))
+}
+
 /// `js_trigger_gc` (quickjs.c:1702): collect when the heap outgrew its
 /// threshold, or ask for a collection at the next safe point.
 #[cold]
@@ -715,18 +774,34 @@ pub(crate) fn allocate_object(data: ObjectData) -> crate::object::ObjRef {
 unsafe fn trigger_gc(heap: *mut Heap) {
     if (*heap).mut_borrows.get() == 0 && (*heap).phase.get() == Phase::None {
         run_cycle_collector(heap);
-        // Aim at 1.5x the live size, like `JS_RunGC` callers do.
         let bytes = (*heap).bytes.get();
-        (*heap).threshold.set(bytes + bytes / 2);
+        (*heap).threshold.set(next_gc_threshold(bytes));
     } else {
-        (*heap).pending.set(true);
+        request_gc(heap);
+    }
+}
+
+#[inline(always)]
+unsafe fn request_gc(heap: *mut Heap) {
+    if !(*heap).pending.replace(true) {
+        PENDING_SAFE_POINTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+unsafe fn clear_pending_gc(heap: *mut Heap) {
+    if (*heap).pending.replace(false) {
+        PENDING_SAFE_POINTS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 /// Interpreter safe point: run a collection that was deferred because a
-/// cell was mutably borrowed. Costs one thread-local load when idle.
+/// cell was mutably borrowed. Costs one relaxed load when idle.
 #[inline(always)]
 pub(crate) fn safe_point() {
+    if PENDING_SAFE_POINTS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     unsafe {
         let heap = heap();
         if (*heap).pending.get() && (*heap).mut_borrows.get() == 0 {
@@ -738,11 +813,11 @@ pub(crate) fn safe_point() {
 #[cold]
 #[inline(never)]
 unsafe fn collect_at_safe_point(heap: *mut Heap) {
-    (*heap).pending.set(false);
+    clear_pending_gc(heap);
     if (*heap).phase.get() == Phase::None {
         run_cycle_collector(heap);
         let bytes = (*heap).bytes.get();
-        (*heap).threshold.set(bytes + bytes / 2);
+        (*heap).threshold.set(next_gc_threshold(bytes));
     }
 }
 
@@ -753,13 +828,14 @@ pub fn run_gc() {
         if (*heap).mut_borrows.get() == 0 && (*heap).phase.get() == Phase::None {
             run_cycle_collector(heap);
         } else {
-            (*heap).pending.set(true);
+            request_gc(heap);
         }
     }
 }
 
 /// `gc_decref_child` (quickjs.c:7690): subtract one internal reference.
-unsafe fn decref_child(child: Raw) {
+#[inline(always)]
+unsafe fn decref_child(heap: *mut Heap, child: Raw) {
     let count = GcHeader::ref_count(child);
     debug_assert!(count > 0, "reference count underflow during collection");
     (*child).ref_count.set(count - 1);
@@ -767,27 +843,21 @@ unsafe fn decref_child(child: Raw) {
     // the candidate list right away.
     if count == 1 && (*child).mark.get() == 1 {
         List::unlink(child);
-        (*heap()).temp.push_back(child);
+        (*heap).temp.push_back(child);
     }
 }
 
 /// `gc_scan_incref_child` (quickjs.c:7722): restore one reference from a
 /// live object, reviving the target when that was its last reference.
-unsafe fn incref_child(child: Raw) {
+#[inline(always)]
+unsafe fn incref_child(heap: *mut Heap, child: Raw) {
     let count = GcHeader::ref_count(child);
     (*child).ref_count.set(count + 1);
     if count == 0 {
-        let heap = heap();
         List::unlink(child);
         (*heap).objects.push_back(child);
         (*child).mark.set(0);
     }
-}
-
-/// `gc_scan_incref_child2`: restore one reference from an object that is
-/// about to be freed.
-unsafe fn incref_dying_child(child: Raw) {
-    (*child).ref_count.set(GcHeader::ref_count(child) + 1);
 }
 
 /// `JS_RunGC`: the three passes of `gc_decref`, `gc_scan` and
@@ -797,10 +867,9 @@ unsafe fn run_cycle_collector(heap: *mut Heap) {
 
     // Pass 1: subtract every reference held by a heap object. Objects left
     // without references are the candidates; nothing external reaches them.
+    let mut tracer = Tracer::new(heap, TraceMode::DecRef);
     for item in (*heap).objects.iter_safe() {
-        mark_children(item, &mut Tracer {
-            visit: &mut |child| unsafe { decref_child(child) },
-        });
+        mark_children(item, &mut tracer);
         (*item).mark.set(1);
         if GcHeader::ref_count(item) == 0 {
             List::unlink(item);
@@ -811,17 +880,15 @@ unsafe fn run_cycle_collector(heap: *mut Heap) {
     // Pass 2: put back the references held by the survivors. A revived
     // candidate moves to the tail of the object list and is scanned too, so
     // everything reachable from a survivor keeps its true reference count.
+    let mut tracer = Tracer::new(heap, TraceMode::IncRef);
     for item in (*heap).objects.iter() {
         (*item).mark.set(0);
-        mark_children(item, &mut Tracer {
-            visit: &mut |child| unsafe { incref_child(child) },
-        });
+        mark_children(item, &mut tracer);
     }
+    let mut tracer = Tracer::new(heap, TraceMode::IncRefDying);
     let mut dead: Vec<(Raw, Layout)> = Vec::new();
     for item in (*heap).temp.iter() {
-        mark_children(item, &mut Tracer {
-            visit: &mut |child| unsafe { incref_dying_child(child) },
-        });
+        mark_children(item, &mut tracer);
         dead.push((item, layout_of(item)));
     }
 
@@ -858,8 +925,9 @@ pub(crate) fn trim_pools() {
                 dealloc(item as *mut u8, layout);
             }
         }
-        (*heap).zero.set(Vec::new());
+        *(*heap).zero.get() = Vec::new();
     }
+    crate::object::trim_function_pool();
 }
 
 /// Runs after a realm's fields have been dropped, collecting cycles that
@@ -980,6 +1048,33 @@ impl<T: ?Sized> GcRefCell<T> {
             Ok(value) => value,
             Err(_) => panic!("GcRefCell<T> already borrowed"),
         }
+    }
+
+    /// Shared reference without changing the borrow counter. Only for
+    /// internal VM paths that read a cell between safepoints and never call
+    /// back into JavaScript while the reference is alive.
+    #[inline(always)]
+    pub(crate) fn get_unchecked(&self) -> &T {
+        debug_assert!(!self.is_writing(), "GcRefCell is mutably borrowed");
+        // SAFETY: callers uphold the no-mutable-borrow contract.
+        unsafe { &*self.value.get() }
+    }
+
+    /// Exclusive access without registering a GC-deferring mutable borrow.
+    /// The callback must not allocate GC cells or call into JavaScript; old
+    /// values that may run destructors are handed back to the caller and
+    /// dropped after the cell is released.
+    #[inline(always)]
+    pub(crate) fn with_mut_unchecked<R>(&self, update: impl FnOnce(&mut T) -> R) -> R {
+        debug_assert!(
+            self.borrow.get() == 0,
+            "GcRefCell already borrowed while writing"
+        );
+        self.borrow.set(WRITING);
+        // SAFETY: the callers guarantee exclusive access and no reentry.
+        let result = update(unsafe { &mut *self.value.get() });
+        self.borrow.set(0);
+        result
     }
 
     /// Immutable borrow, or an error while mutably borrowed.

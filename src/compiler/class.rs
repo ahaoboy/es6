@@ -85,7 +85,7 @@ impl Compiler<'_> {
                 is_class_fields: false,
                 simple_params: 0,
                 source: self.source_name.clone(),
-                name_atom: std::cell::RefCell::new(None),
+                name_atom: crate::string::JsString::from(name.as_str()),
             }));
         }
         let instance_init = self.compile_field_initializer(&instance_fields)?;
