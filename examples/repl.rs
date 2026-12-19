@@ -1,4 +1,5 @@
 //! A minimal REPL built with the embedding API.
+//! Press Ctrl+C or call `exit()` to quit.
 //!
 //! Run with:
 //!
@@ -17,10 +18,64 @@ fn print(text: String) {
 }
 
 fn main() {
+    interrupt::install();
     if let Err(error) = es6::run(repl) {
         eprintln!("{error}");
         std::process::exit(1);
     }
+}
+
+#[cfg(windows)]
+mod interrupt {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+        fn ExitProcess(exit_code: u32) -> !;
+    }
+
+    unsafe extern "system" fn handler(ctrl_type: u32) -> i32 {
+        // CTRL_C_EVENT = 0, CTRL_BREAK_EVENT = 1.
+        if ctrl_type <= 1 {
+            unsafe { ExitProcess(0) }
+        } else {
+            0
+        }
+    }
+
+    pub fn install() {
+        unsafe {
+            SetConsoleCtrlHandler(Some(handler), 1);
+        }
+    }
+}
+
+#[cfg(unix)]
+mod interrupt {
+    const SIGINT: i32 = 2;
+
+    unsafe extern "C" {
+        fn signal(signal: i32, handler: extern "C" fn(i32)) -> usize;
+        fn _exit(status: i32);
+    }
+
+    extern "C" fn handler(_signal: i32) {
+        // `_exit` is async-signal-safe, unlike `std::process::exit`.
+        unsafe { _exit(0) };
+    }
+
+    pub fn install() {
+        unsafe {
+            signal(SIGINT, handler);
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+mod interrupt {
+    pub fn install() {}
 }
 
 fn repl() -> Result<()> {
