@@ -8,10 +8,11 @@ use crate::string::JsString;
 use crate::value::JsValue;
 
 fn to_property_key(ctx: &Ctx<'_>, raw: JsValue) -> Result<PropKey> {
-    let mut realm = ctx.context.realm.borrow_mut();
-    crate::vm::to_property_key(&mut realm, raw).map_err(|value| {
-        let message = crate::vm::display_error(&realm, value.clone());
-        Error::from_value(value, message)
+    ctx.with_realm(|realm| {
+        crate::vm::to_property_key(realm, raw).map_err(|value| {
+            let message = crate::vm::display_error(realm, value.clone());
+            Error::from_value(value, message)
+        })
     })
 }
 
@@ -82,9 +83,21 @@ impl<'js> IntoAtom<'js> for usize {
     }
 }
 
+impl<'js> IntoAtom<'js> for &usize {
+    fn into_atom(self, _ctx: &Ctx<'js>) -> Result<PropKey> {
+        Ok(PropKey::Index(*self))
+    }
+}
+
 impl<'js> IntoAtom<'js> for bool {
     fn into_atom(self, _ctx: &Ctx<'js>) -> Result<PropKey> {
         Ok(PropKey::from(if self { "true" } else { "false" }))
+    }
+}
+
+impl<'js> IntoAtom<'js> for &bool {
+    fn into_atom(self, ctx: &Ctx<'js>) -> Result<PropKey> {
+        (*self).into_atom(ctx)
     }
 }
 
@@ -94,6 +107,12 @@ macro_rules! into_atom_numbers {
             impl<'js> IntoAtom<'js> for $type {
                 fn into_atom(self, _ctx: &Ctx<'js>) -> Result<PropKey> {
                     Ok(PropKey::from(self.to_string()))
+                }
+            }
+
+            impl<'js> IntoAtom<'js> for &$type {
+                fn into_atom(self, ctx: &Ctx<'js>) -> Result<PropKey> {
+                    (*self).into_atom(ctx)
                 }
             }
         )*

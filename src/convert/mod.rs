@@ -326,3 +326,124 @@ mod rqjs_parity_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod rqjs_conversion_tests {
+    use super::*;
+    use crate::runtime::{Error, Runtime};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, RwLock};
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn reference_and_result_conversions() {
+        let runtime = Runtime::new().expect("runtime");
+        runtime.context().with(|ctx| {
+            let number = &7i32;
+            let value = number.into_js(&ctx).expect("&i32");
+            assert_eq!(value.get::<i32>().expect("i32"), 7);
+
+            let text = String::from("hello");
+            let value = (&text).into_js(&ctx).expect("&String");
+            assert_eq!(value.get::<String>().expect("String"), "hello");
+
+            let option = Some(String::from("optional"));
+            let value = (&option).into_js(&ctx).expect("&Option");
+            assert_eq!(
+                value.get::<Option<String>>().expect("Option"),
+                Some("optional".to_string())
+            );
+
+            let list = vec![1i32, 2, 3];
+            let value = (&list).into_js(&ctx).expect("&Vec");
+            assert_eq!(value.get::<Vec<i32>>().expect("Vec"), list);
+
+            let map = HashMap::from([("a".to_string(), 1i32)]);
+            let value = (&map).into_js(&ctx).expect("&HashMap");
+            assert_eq!(value.get::<HashMap<String, i32>>().expect("map"), map);
+
+            let cell = RefCell::new(5i32);
+            let value = (&cell).into_js(&ctx).expect("&RefCell");
+            assert_eq!(value.get::<i32>().expect("i32"), 5);
+
+            let mutex = Mutex::new(6i32);
+            let value = (&mutex).into_js(&ctx).expect("&Mutex");
+            assert_eq!(value.get::<i32>().expect("i32"), 6);
+
+            let lock = RwLock::new(7i32);
+            let value = (&lock).into_js(&ctx).expect("&RwLock");
+            assert_eq!(value.get::<i32>().expect("i32"), 7);
+
+            let result: std::result::Result<i32, Error> = Ok(42);
+            let value = result.into_js(&ctx).expect("Result");
+            assert_eq!(value.get::<i32>().expect("i32"), 42);
+
+            let value: Result<i32> = ctx.eval("9").expect("Result from_js");
+            assert_eq!(value.expect("ok"), 9);
+        });
+    }
+
+    #[test]
+    fn hashbrown_and_indexmap_conversions() {
+        let runtime = Runtime::new().expect("runtime");
+        runtime.context().with(|ctx| {
+            let mut hb_map = hashbrown::HashMap::new();
+            hb_map.insert("a".to_string(), 1i32);
+            hb_map.insert("b".to_string(), 2i32);
+            let value = hb_map.clone().into_js(&ctx).expect("hashbrown map");
+            let back: hashbrown::HashMap<String, i32> = value.get().expect("from hashbrown map");
+            assert_eq!(back, hb_map);
+
+            let mut hb_set = hashbrown::HashSet::new();
+            hb_set.insert(1i32);
+            hb_set.insert(2i32);
+            let value = hb_set.clone().into_js(&ctx).expect("hashbrown set");
+            let back: hashbrown::HashSet<i32> = value.get().expect("from hashbrown set");
+            assert_eq!(back, hb_set);
+
+            let mut index_map = indexmap::IndexMap::new();
+            index_map.insert("x".to_string(), 10i32);
+            index_map.insert("y".to_string(), 20i32);
+            let value = index_map.clone().into_js(&ctx).expect("indexmap map");
+            let back: indexmap::IndexMap<String, i32> = value.get().expect("from indexmap map");
+            assert_eq!(back, index_map);
+
+            let mut index_set = indexmap::IndexSet::new();
+            index_set.insert("a".to_string());
+            index_set.insert("b".to_string());
+            let value = index_set.clone().into_js(&ctx).expect("indexmap set");
+            let back: indexmap::IndexSet<String> = value.get().expect("from indexmap set");
+            assert_eq!(back, index_set);
+        });
+    }
+
+    #[test]
+    fn extended_tuples() {
+        let runtime = Runtime::new().expect("runtime");
+        runtime.context().with(|ctx| {
+            let tuple = (1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32, 9i32);
+            let value = tuple.into_js(&ctx).expect("9-tuple into_js");
+            let back: (i32, i32, i32, i32, i32, i32, i32, i32, i32) =
+                value.get().expect("9-tuple from_js");
+            assert_eq!(back, tuple);
+        });
+    }
+
+    #[test]
+    fn system_time_conversion() {
+        let runtime = Runtime::new().expect("runtime");
+        runtime.context().with(|ctx| {
+            let time = SystemTime::UNIX_EPOCH + Duration::from_millis(1_234_567_890);
+            let value = time.into_js(&ctx).expect("SystemTime into_js");
+            let back: SystemTime = value.get().expect("SystemTime from_js");
+            assert_eq!(back, time);
+
+            let from_js: SystemTime = ctx.eval("new Date(123456789)").expect("Date to SystemTime");
+            assert_eq!(
+                from_js,
+                SystemTime::UNIX_EPOCH + Duration::from_millis(123456789)
+            );
+        });
+    }
+}

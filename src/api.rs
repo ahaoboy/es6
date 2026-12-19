@@ -9,13 +9,16 @@ use std::marker::PhantomData;
 use crate::convert::{FromAtom, FromIteratorJs, FromJs, IntoAtom, IntoJs};
 use crate::module::{Module, ModuleRegistry};
 use crate::object::PropKey;
-use crate::runtime::{Context, Error, Result};
+use crate::runtime::{Context, Error, Realm, Result};
 use crate::value::JsValue;
 
 /// A borrowed context, equivalent to `rquickjs::Ctx<'js>`.
 #[derive(Clone, Copy)]
 pub struct Ctx<'js> {
     pub(crate) context: &'js Context,
+    /// Direct realm access used while a native function callback is running;
+    /// the VM already holds the exclusive realm borrow in that case.
+    pub(crate) realm: Option<*mut Realm>,
     _marker: PhantomData<&'js ()>,
 }
 
@@ -23,22 +26,82 @@ impl<'js> Ctx<'js> {
     pub(crate) fn new(context: &'js Context) -> Self {
         Self {
             context,
+            realm: None,
             _marker: PhantomData,
         }
     }
 
+    pub(crate) fn with_realm_ptr(context: &'js Context, realm: &mut Realm) -> Self {
+        Self {
+            context,
+            realm: Some(realm as *mut Realm),
+            _marker: PhantomData,
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn with_realm<R>(&self, f: impl FnOnce(&mut Realm) -> R) -> R {
+        match self.realm {
+            // SAFETY: only created for the duration of a native callback where
+            // the VM already owns the exclusive realm borrow.
+            Some(realm) => f(unsafe { &mut *realm }),
+            None => {
+                let mut realm = self.context.realm.borrow_mut();
+                f(&mut realm)
+            }
+        }
+    }
+
+    fn eval_raw(&self, source: &str) -> Result<JsValue> {
+        if self.realm.is_none() {
+            return self.context.eval(source);
+        }
+        let program = crate::parser::parse(source).map_err(|error| {
+            Error::syntax(error.message, error.offset, error.line, error.column)
+        })?;
+        let definition = crate::compiler::compile_program(&program).map_err(|error| {
+            if error.offset > 0 || error.line > 0 {
+                Error::syntax(error.message, error.offset, error.line, error.column)
+            } else {
+                Error::message(error.to_string())
+            }
+        })?;
+        self.with_realm(|realm| {
+            let global = realm.global.clone();
+            let value = crate::vm::execute_script(realm, definition, JsValue::Object(global))
+                .map_err(|value| {
+                    let message = crate::vm::display_error(realm, value.clone());
+                    let mut error = Error::from_value(value, message);
+                    if let Some(offset) = crate::vm::take_error_offset() {
+                        let (line, column) = crate::runtime::line_column(source, offset);
+                        error = error.with_position(offset, line, column);
+                    }
+                    error
+                })?;
+            realm.drain_jobs().map_err(|value| {
+                let message = crate::vm::display_error(realm, value.clone());
+                Error::from_value(value, message)
+            })?;
+            Ok(value)
+        })
+    }
+
     pub fn eval<T: FromJs<'js>, S: AsRef<str>>(&self, source: S) -> Result<T> {
-        let raw = self.context.eval(source.as_ref())?;
+        let raw = self.eval_raw(source.as_ref())?;
         T::from_js(self, Value { raw, ctx: *self })
     }
 
     pub fn eval_file<T: FromJs<'js>, P: AsRef<std::path::Path>>(&self, path: P) -> Result<T> {
-        let raw = self.context.eval_file(path)?;
+        let path = path.as_ref();
+        let source =
+            std::fs::read_to_string(path).map_err(|error| Error::message(error.to_string()))?;
+        let raw = self.eval_raw(&source)?;
         T::from_js(self, Value { raw, ctx: *self })
     }
 
     pub fn globals(&self) -> Object<'js> {
-        Object::from_raw(*self, self.context.global())
+        let raw = self.with_realm(|realm| crate::object::Object::from_ref(realm.global.clone()));
+        Object::from_raw(*self, raw)
     }
 
     /// `JS_NewModuleDef` (quickjs.c:4415): parse and compile a module.
@@ -89,18 +152,14 @@ impl<'js> Ctx<'js> {
     }
 
     pub fn object(&self) -> Object<'js> {
-        Object {
-            raw: self.context.object(),
-            ctx: *self,
-        }
+        let raw = self.with_realm(|realm| crate::object::Object::from_ref(realm.object()));
+        Object::from_raw(*self, raw)
     }
 
     pub fn array(&self) -> Array<'js> {
+        let raw = self.with_realm(|realm| crate::object::Object::from_ref(realm.array(Vec::new())));
         Array {
-            object: Object {
-                raw: self.context.array(std::iter::empty()),
-                ctx: *self,
-            },
+            object: Object::from_raw(*self, raw),
         }
     }
 
@@ -109,10 +168,8 @@ impl<'js> Ctx<'js> {
     }
 
     pub fn eval_value<S: AsRef<str>>(&self, source: S) -> Result<Value<'js>> {
-        Ok(Value {
-            raw: self.context.eval(source.as_ref())?,
-            ctx: *self,
-        })
+        let raw = self.eval_raw(source.as_ref())?;
+        Ok(Value { raw, ctx: *self })
     }
 
     pub fn undefined(&self) -> Value<'js> {
@@ -130,11 +187,21 @@ impl<'js> Ctx<'js> {
     }
 
     pub fn to_string(&self, value: &Value<'js>) -> Result<String> {
-        self.context.to_string(&value.raw)
+        self.with_realm(|realm| {
+            crate::vm::to_string(realm, value.raw.clone()).map_err(|value| {
+                let message = crate::vm::display_error(realm, value.clone());
+                Error::from_value(value, message)
+            })
+        })
     }
 
     pub fn to_number(&self, value: &Value<'js>) -> Result<f64> {
-        self.context.to_number(&value.raw)
+        self.with_realm(|realm| {
+            crate::vm::to_numeric(realm, value.raw.clone()).map_err(|value| {
+                let message = crate::vm::display_error(realm, value.clone());
+                Error::from_value(value, message)
+            })
+        })
     }
 
     /// Run one pending promise/await job, like
@@ -214,11 +281,11 @@ impl<'js> Value<'js> {
     }
 
     pub fn as_function(&self) -> Option<Function<'js>> {
-        self.raw.as_function().map(|function| Function {
-            object: Object {
-                raw: function.as_object(),
-                ctx: self.ctx,
-            },
+        if !self.raw.is_function() {
+            return None;
+        }
+        self.raw.as_object().map(|raw| Function {
+            object: Object { raw, ctx: self.ctx },
         })
     }
 
@@ -273,14 +340,14 @@ impl<'js> Object<'js> {
 
     pub fn get<K: IntoAtom<'js>, V: FromJs<'js>>(&self, key: K) -> Result<V> {
         let key = key.into_atom(&self.ctx)?;
-        let mut realm = self.ctx.context.realm.borrow_mut();
-        let value =
-            crate::vm::get_value_property(&mut realm, &JsValue::Object(self.raw.to_ref()), &key)
-                .map_err(|value| {
-                    let message = crate::vm::display_error(&realm, value.clone());
+        let value = self.ctx.with_realm(|realm| {
+            crate::vm::get_value_property(realm, &JsValue::Object(self.raw.to_ref()), &key).map_err(
+                |value| {
+                    let message = crate::vm::display_error(realm, value.clone());
                     Error::from_value(value, message)
-                })?;
-        drop(realm);
+                },
+            )
+        })?;
         V::from_js(
             &self.ctx,
             Value {
@@ -300,17 +367,18 @@ impl<'js> Object<'js> {
     pub fn set<K: IntoAtom<'js>, V: IntoJs<'js>>(&self, key: K, value: V) -> Result<()> {
         let key = key.into_atom(&self.ctx)?;
         let value = value.into_js(&self.ctx)?;
-        let mut realm = self.ctx.context.realm.borrow_mut();
-        crate::vm::set_value_property(
-            &mut realm,
-            &JsValue::Object(self.raw.to_ref()),
-            &key,
-            value.into_raw(),
-            true,
-        )
-        .map_err(|value| {
-            let message = crate::vm::display_error(&realm, value.clone());
-            Error::from_value(value, message)
+        self.ctx.with_realm(|realm| {
+            crate::vm::set_value_property(
+                realm,
+                &JsValue::Object(self.raw.to_ref()),
+                &key,
+                value.into_raw(),
+                true,
+            )
+            .map_err(|value| {
+                let message = crate::vm::display_error(realm, value.clone());
+                Error::from_value(value, message)
+            })
         })
     }
 
@@ -614,81 +682,12 @@ impl<'js> IntoIterator for Array<'js> {
 /// Function handle.
 #[derive(Clone)]
 pub struct Function<'js> {
-    object: Object<'js>,
+    pub(crate) object: Object<'js>,
 }
 
 impl<'js> Function<'js> {
     pub fn from_value(value: &Value<'js>) -> Option<Self> {
         value.as_function()
-    }
-
-    pub fn call<R: FromJs<'js>>(&self, arguments: &[Value<'js>]) -> Result<R> {
-        self.call_with_this(
-            &Value {
-                raw: JsValue::Undefined,
-                ctx: self.object.ctx,
-            },
-            arguments,
-        )
-    }
-
-    /// Call with an explicit receiver, like `js_call` with a `this` value
-    /// (`JS_CallInternal`, quickjs.c:18051).
-    pub fn call_with_this<R: FromJs<'js>>(
-        &self,
-        this: &Value<'js>,
-        arguments: &[Value<'js>],
-    ) -> Result<R> {
-        let arguments: Vec<JsValue> = arguments.iter().map(|value| value.raw.clone()).collect();
-        let mut realm = self.object.ctx.context.realm.borrow_mut();
-        let result = crate::vm::call_value(
-            &mut realm,
-            JsValue::Object(self.object.raw.to_ref()),
-            this.raw.clone(),
-            &arguments,
-        )
-        .map_err(|value| {
-            let message = crate::vm::display_error(&realm, value.clone());
-            Error::from_value(value, message)
-        })?;
-        realm.drain_jobs().map_err(|value| {
-            let message = crate::vm::display_error(&realm, value.clone());
-            Error::from_value(value, message)
-        })?;
-        drop(realm);
-        R::from_js(
-            &self.object.ctx,
-            Value {
-                raw: result,
-                ctx: self.object.ctx,
-            },
-        )
-    }
-
-    pub fn construct<R: FromJs<'js>>(&self, arguments: &[Value<'js>]) -> Result<R> {
-        let arguments: Vec<JsValue> = arguments.iter().map(|value| value.raw.clone()).collect();
-        let mut realm = self.object.ctx.context.realm.borrow_mut();
-        let result = crate::vm::construct_value(
-            &mut realm,
-            JsValue::Object(self.object.raw.to_ref()),
-            &arguments,
-        )
-        .map_err(|value| {
-            let message = crate::vm::display_error(&realm, value.clone());
-            Error::from_value(value, message)
-        })?;
-        realm.drain_jobs().map_err(|value| {
-            let message = crate::vm::display_error(&realm, value.clone());
-            Error::from_value(value, message)
-        })?;
-        drop(realm);
-        R::from_js(
-            &self.object.ctx,
-            Value {
-                raw: result,
-                ctx: self.object.ctx,
-            },
-        )
     }
 
     pub fn into_object(self) -> Object<'js> {

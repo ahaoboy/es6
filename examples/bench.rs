@@ -7,7 +7,7 @@
 //! cargo run --release --example bench
 //! ```
 
-use es6::{Ctx, FromJs, JsValue, Object, Result, Value};
+use es6::{Ctx, FromJs, Object, Result, Value};
 
 /// Input and repeat count for the benchmark; change these to test other runs.
 const FIB_N: u64 = 30;
@@ -104,25 +104,14 @@ fn main() {
 fn bench() -> Result<()> {
     let runtime = es6::Runtime::new()?;
     let modules = runtime.modules();
-    let ctx = runtime.context();
 
     // JavaScript implementation loaded through the JS module loader.
     modules.define("fib_js", JS_FIB)?;
 
-    // Native Rust implementation exposed as a host module with a default
-    // export, so the benchmark calls both implementations through JS.
-    let rust_fib = ctx.function("fib", 1, |_realm, _this, arguments| {
-        let n = arguments
-            .first()
-            .and_then(|value| value.as_number())
-            .unwrap_or(0.0);
-        let n = if n <= 0.0 { 0 } else { n as u64 };
-        Ok(JsValue::number(fib_rust(n) as f64))
-    });
-
-    ctx.with(|ctx| -> Result<()> {
-        // Expose the native Rust implementation as a host module with a
-        // default export; `IntoJs` converts the function in this context.
+    runtime.context().with(|ctx| -> Result<()> {
+        // Register the native Rust implementation with the rquickjs-style
+        // typed function API and expose it as a host module.
+        let rust_fib = es6::Function::new(ctx, |n: u64| fib_rust(n))?;
         let host = ctx.object();
         host.set("default", rust_fib)?;
         modules.register("fib_rs", host.into_value().into_raw());

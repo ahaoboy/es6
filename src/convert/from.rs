@@ -5,9 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDequ
 use std::hash::{BuildHasher, Hash};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime};
 
 use super::{FromAtom, FromJs, List, type_error, type_name};
 use crate::api::{Array, Ctx, Function, Object, Value};
+use crate::object::ObjectKind;
 use crate::runtime::{Error, Result};
 use crate::value::JsValue;
 fn expect_number(value: &Value<'_>) -> Result<f64> {
@@ -56,6 +58,12 @@ impl<'js> FromJs<'js> for Value<'js> {
 impl<'js, T: FromJs<'js>> FromJs<'js> for List<T> {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         T::from_js(ctx, value).map(List)
+    }
+}
+
+impl<'js, T: FromJs<'js>> FromJs<'js> for Result<T> {
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        T::from_js(ctx, value).map(Ok)
     }
 }
 
@@ -348,6 +356,76 @@ where
     }
 }
 
+impl<'js, T, S> FromJs<'js> for hashbrown::HashSet<T, S>
+where
+    T: FromJs<'js> + Eq + Hash,
+    S: BuildHasher + Default,
+{
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        Array::from_js(ctx, value)?.iter::<T>().collect()
+    }
+}
+
+impl<'js, T, S> FromJs<'js> for indexmap::IndexSet<T, S>
+where
+    T: FromJs<'js> + Eq + Hash,
+    S: BuildHasher + Default,
+{
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        Array::from_js(ctx, value)?.iter::<T>().collect()
+    }
+}
+
+impl<'js, K, V, S> FromJs<'js> for hashbrown::HashMap<K, V, S>
+where
+    K: FromAtom<'js> + Eq + Hash,
+    V: FromJs<'js>,
+    S: BuildHasher + Default,
+{
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        Object::from_js(ctx, value)?.props::<K, V>().collect()
+    }
+}
+
+impl<'js, K, V, S> FromJs<'js> for indexmap::IndexMap<K, V, S>
+where
+    K: FromAtom<'js> + Eq + Hash,
+    V: FromJs<'js>,
+    S: BuildHasher + Default,
+{
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        Object::from_js(ctx, value)?.props::<K, V>().collect()
+    }
+}
+
+impl<'js> FromJs<'js> for SystemTime {
+    fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| type_error(&value, "a Date object"))?;
+        let millis = {
+            let raw = object.raw.to_ref();
+            let data = raw.borrow();
+            match &data.kind {
+                ObjectKind::Date(millis) => *millis,
+                _ => return Err(Error::message("expected a Date object")),
+            }
+        };
+        if !millis.is_finite() {
+            return Err(Error::message("Invalid Date"));
+        }
+        let millis = millis.trunc() as i64;
+        if millis >= 0 {
+            SystemTime::UNIX_EPOCH
+                .checked_add(Duration::from_millis(millis as u64))
+                .ok_or_else(|| Error::message("SystemTime timestamp is too large"))
+        } else {
+            SystemTime::UNIX_EPOCH
+                .checked_sub(Duration::from_millis(millis.unsigned_abs()))
+                .ok_or_else(|| Error::message("SystemTime timestamp is too small"))
+        }
+    }
+}
 macro_rules! tuple_from_impls {
     ($(($($name:ident),+) ($len:expr) [$($idx:tt),+])+) => {
         $(
@@ -378,4 +456,12 @@ tuple_from_impls! {
     (A, B, C, D, E, F) (6) [0, 1, 2, 3, 4, 5]
     (A, B, C, D, E, F, G) (7) [0, 1, 2, 3, 4, 5, 6]
     (A, B, C, D, E, F, G, H) (8) [0, 1, 2, 3, 4, 5, 6, 7]
+    (A, B, C, D, E, F, G, H, I) (9) [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    (A, B, C, D, E, F, G, H, I, J) (10) [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    (A, B, C, D, E, F, G, H, I, J, K) (11) [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    (A, B, C, D, E, F, G, H, I, J, K, L) (12) [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    (A, B, C, D, E, F, G, H, I, J, K, L, M) (13) [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    (A, B, C, D, E, F, G, H, I, J, K, L, M, N) (14) [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    (A, B, C, D, E, F, G, H, I, J, K, L, M, N, O) (15) [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    (A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P) (16) [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 }

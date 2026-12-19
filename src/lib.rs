@@ -45,6 +45,7 @@ pub mod bytecode;
 mod coerce;
 pub mod compiler;
 pub mod convert;
+pub mod function;
 pub mod gc;
 pub mod lexer;
 mod module;
@@ -61,6 +62,10 @@ pub use api::{Array, Ctx, Function, Object, Value};
 #[cfg(feature = "serde")]
 pub use convert::from_js_value;
 pub use convert::{Coerced, FromAtom, FromIteratorJs, FromJs, IntoAtom, IntoJs, IteratorJs, List};
+pub use function::{
+    Exhaustive, Flat, Func, FuncArg, IntoArg, IntoArgs, IntoJsFunc, MutFn, Null, OnceFn, Opt,
+    ParamRequirement, Params, ParamsAccessor, Rest, This,
+};
 pub use module::{Module, ModuleRegistry};
 pub use object::Property;
 pub use runtime::{Context, DEFAULT_STACK_SIZE, Error, Result, Runtime, run};

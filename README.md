@@ -105,9 +105,26 @@ Conversions mirror rquickjs's conversion layer:
   JavaScript coercion.
 
 Implementations cover primitives, strings, `Option`, tuples, arrays/slices,
-vectors, lists, sets, maps, smart pointers and interior-mutability wrappers.
+vectors, lists, sets, maps (including hashbrown/indexmap), references,
+`Result`, `SystemTime`, smart pointers and interior-mutability wrappers.
 Custom structs implement `FromJs`/`IntoJs` directly; `examples/bench.rs`
-demonstrates manual `FromJs` conversion of its result object.
+demonstrates registration of a typed Rust function and manual `FromJs`
+conversion of its result object.
+
+Rust callbacks are registered through `Function::new(ctx, callback)` or
+`Func::from(callback)`. Typed arguments use `FromJs` and return values use
+`IntoJs`; `This`, `Opt`, `Rest`, `Flat`, `Exhaustive`, `MutFn` and `OnceFn`
+cover receiver, optional/rest arguments and stateful closures. JavaScript
+functions retrieved from the VM can be called with Rust values through
+`call((arg1, arg2))`:
+
+```rust
+let add = Function::new(ctx, |a: i32, b: i32| a + b)?;
+ctx.globals().set("add", add)?;
+
+let js_add: Function = ctx.eval("(a, b) => a + b")?;
+let result: i32 = js_add.call((2, 3))?;
+```
 
 Schema-based serde conversion is an optional `serde` feature and is not part
 of the default core. Enable it with `--features serde` to use
