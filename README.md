@@ -92,6 +92,7 @@ Runnable examples:
 cargo run --example fib   # JS fib module + import/export default -> 55
 cargo run --example pkg   # fs/path/os: print ~/package.json name/version or null
 cargo run --release --example bench  # JS fib(30) vs native Rust fib(30), 10-run average
+cargo run --example repl             # minimal interactive JavaScript REPL
 ```
 
 Conversions mirror rquickjs's conversion layer:

@@ -68,12 +68,8 @@ impl<'js, T: FromJs<'js>> FromJs<'js> for Result<T> {
 }
 
 impl<'js> FromJs<'js> for () {
-    fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        if value.raw.is_nullish() {
-            Ok(())
-        } else {
-            Err(type_error(&value, "undefined or null"))
-        }
+    fn from_js(_ctx: &Ctx<'js>, _value: Value<'js>) -> Result<Self> {
+        Ok(())
     }
 }
 
