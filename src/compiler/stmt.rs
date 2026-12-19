@@ -339,7 +339,11 @@ impl Compiler<'_> {
                 continue;
             }
             if let Some(init) = declarator.init {
-                self.compile_expr(init)?;
+                let inferred = match self.pattern(declarator.pattern) {
+                    Pattern::Ident(name) => Some(self.text(name).to_string()),
+                    _ => None,
+                };
+                self.compile_expr_with_inferred_name(init, inferred.as_deref())?;
             } else {
                 self.emit(Op::Undefined);
             }

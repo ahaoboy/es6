@@ -213,6 +213,8 @@ pub struct Realm {
     pub(crate) active_timer: Option<u64>,
     #[cfg(feature = "timers")]
     pub(crate) active_timer_cancelled: bool,
+    #[cfg(feature = "child_process")]
+    pub(crate) processes: Vec<crate::modules::child_process::ChildProcessEntry>,
     /// Compiled JavaScript module definitions, evaluated namespaces and host
     /// modules returned by `require()`.
     pub(crate) module_store: crate::module::ModuleStore,
@@ -330,6 +332,8 @@ impl Realm {
             active_timer: None,
             #[cfg(feature = "timers")]
             active_timer_cancelled: false,
+            #[cfg(feature = "child_process")]
+            processes: Vec::new(),
             module_store: crate::module::ModuleStore::new(),
             call_depth: 0,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
@@ -471,7 +475,22 @@ impl Realm {
         iterator
             .borrow_mut()
             .define("next", crate::object::Property::hidden(next));
+        self.install_iterator_protocol(&iterator);
         iterator
+    }
+
+    fn install_iterator_protocol(&self, iterator: &ObjRef) {
+        if let Some(&symbol) = self.well_known_symbols.get("iterator") {
+            let self_fn = self.native_function(
+                "[Symbol.iterator]",
+                0,
+                |_realm, this, _arguments| Ok(this.clone()),
+            );
+            iterator.borrow_mut().define(
+                crate::object::PropKey::Symbol(symbol),
+                crate::object::Property::hidden(self_fn),
+            );
+        }
     }
 
     /// Live array iterator (ES2022 23.1.5.1), like QuickJS
@@ -489,6 +508,7 @@ impl Realm {
         iterator
             .borrow_mut()
             .define("next", crate::object::Property::hidden(next));
+        self.install_iterator_protocol(&iterator);
         iterator
     }
 
@@ -501,6 +521,7 @@ impl Realm {
         iterator
             .borrow_mut()
             .define("next", crate::object::Property::hidden(next));
+        self.install_iterator_protocol(&iterator);
         iterator
     }
 
@@ -1042,8 +1063,8 @@ impl Runtime {
         self.run_jobs()
     }
 
-    /// Drain promise jobs and execute timers until no timers remain.
-    #[cfg(feature = "timers")]
+    /// Drain promise jobs and execute timers/child processes until idle.
+    #[cfg(any(feature = "timers", feature = "child_process"))]
     pub fn run_event_loop(&self) -> Result<()> {
         self.context.run_event_loop()
     }
@@ -1289,14 +1310,35 @@ impl Context {
         self.run_jobs()
     }
 
-    /// Run the microtask queue and timers until the timer queue is empty.
-    #[cfg(feature = "timers")]
+    /// Run the microtask queue, host child processes and timers until no
+    /// pending event source remains.
+    #[cfg(any(feature = "timers", feature = "child_process"))]
     pub fn run_event_loop(&self) -> Result<()> {
         loop {
             self.run_jobs()?;
+            #[cfg(feature = "child_process")]
+            {
+                let mut realm = self.realm.borrow_mut();
+                crate::modules::child_process::poll(&mut realm).map_err(|value| {
+                    let message = crate::vm::display_error(&realm, value.clone());
+                    Error::from_value(value, message)
+                })?;
+            }
             let delay = {
                 let realm = self.realm.borrow();
-                crate::modules::timers::next_delay(&realm)
+                #[cfg(feature = "timers")]
+                let timer_delay = crate::modules::timers::next_delay(&realm);
+                #[cfg(not(feature = "timers"))]
+                let timer_delay: Option<std::time::Duration> = None;
+                #[cfg(feature = "child_process")]
+                let process_delay = crate::modules::child_process::next_delay(&realm);
+                #[cfg(not(feature = "child_process"))]
+                let process_delay: Option<std::time::Duration> = None;
+                match (timer_delay, process_delay) {
+                    (Some(left), Some(right)) => Some(left.min(right)),
+                    (Some(delay), None) | (None, Some(delay)) => Some(delay),
+                    (None, None) => None,
+                }
             };
             let Some(delay) = delay else {
                 break;
@@ -1304,11 +1346,14 @@ impl Context {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
-            let mut realm = self.realm.borrow_mut();
-            crate::modules::timers::run_due(&mut realm).map_err(|value| {
-                let message = crate::vm::display_error(&realm, value.clone());
-                Error::from_value(value, message)
-            })?;
+            #[cfg(feature = "timers")]
+            {
+                let mut realm = self.realm.borrow_mut();
+                crate::modules::timers::run_due(&mut realm).map_err(|value| {
+                    let message = crate::vm::display_error(&realm, value.clone());
+                    Error::from_value(value, message)
+                })?;
+            }
         }
         Ok(())
     }

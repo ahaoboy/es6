@@ -19,22 +19,48 @@ pub(crate) struct TimerEntry {
     pub(crate) arguments: Vec<JsValue>,
 }
 
+pub(crate) fn schedule_value(
+    realm: &mut Realm,
+    callback: JsValue,
+    delay_ms: f64,
+    repeating: bool,
+    arguments: Vec<JsValue>,
+) -> JsResult<u64> {
+    if !callback.is_function() {
+        return Err(realm.type_error("callback must be a function"));
+    }
+    let delay = if delay_ms.is_nan() {
+        0.0
+    } else {
+        delay_ms.max(0.0)
+    };
+    let id = realm.next_timer_id;
+    realm.next_timer_id = realm.next_timer_id.wrapping_add(1);
+    let interval = repeating.then(|| Duration::from_secs_f64(delay / 1000.0));
+    let due = Instant::now() + Duration::from_secs_f64(delay / 1000.0);
+    realm.timers.push(TimerEntry {
+        id,
+        due,
+        interval,
+        callback,
+        arguments,
+    });
+    Ok(id)
+}
+
 fn schedule(realm: &mut Realm, arguments: &[JsValue], repeating: bool) -> JsResult<JsValue> {
     let callback = argument(arguments, 0);
     if !callback.is_function() {
         return Err(realm.type_error("callback must be a function"));
     }
-    let delay = number_argument(realm, arguments, 1, 0.0)?.max(0.0);
-    let id = realm.next_timer_id;
-    realm.next_timer_id = realm.next_timer_id.wrapping_add(1);
-    let interval = repeating.then(|| Duration::from_secs_f64(delay / 1000.0));
-    realm.timers.push(TimerEntry {
-        id,
-        due: Instant::now() + Duration::from_secs_f64(delay / 1000.0),
-        interval,
+    let delay = number_argument(realm, arguments, 1, 0.0)?;
+    let id = schedule_value(
+        realm,
         callback,
-        arguments: arguments.iter().skip(2).cloned().collect(),
-    });
+        delay,
+        repeating,
+        arguments.iter().skip(2).cloned().collect(),
+    )?;
     Ok(JsValue::number(id as f64))
 }
 
@@ -53,9 +79,13 @@ fn set_immediate(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> J
     }
     let id = realm.next_timer_id;
     realm.next_timer_id = realm.next_timer_id.wrapping_add(1);
+    // `setImmediate` runs before `setTimeout(fn, 0)` queued at the same time.
+    let due = Instant::now()
+        .checked_sub(Duration::from_millis(600))
+        .unwrap_or_else(Instant::now);
     realm.timers.push(TimerEntry {
         id,
-        due: Instant::now(),
+        due,
         interval: None,
         callback,
         arguments: arguments.iter().skip(1).cloned().collect(),
@@ -64,9 +94,13 @@ fn set_immediate(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> J
 }
 
 fn clear_timer(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
-    let id = number_argument(realm, arguments, 0, f64::NAN)?;
-    if id.is_finite() {
-        let id = id.max(0.0) as u64;
+    let id = match argument(arguments, 0) {
+        JsValue::Int(id) => id as f64,
+        JsValue::Float(id) => id,
+        _ => return Ok(JsValue::Undefined),
+    };
+    if id.is_finite() && id >= 0.0 {
+        let id = id.trunc() as u64;
         let mut removed = false;
         realm.timers.retain(|timer| {
             if timer.id == id {

@@ -536,7 +536,7 @@ pub fn to_string(realm: &mut Realm, value: JsValue) -> JsResult<String> {
     }
 }
 
-fn format_date(value: f64) -> String {
+pub(crate) fn format_date(value: f64) -> String {
     if !value.is_finite() {
         return "Invalid Date".into();
     }

@@ -147,7 +147,7 @@ fn run(cli: Cli) -> miette::Result<()> {
                 .map_err(|error| Report::new(JsDiagnostic::new(error, &name, source.clone())))?
         };
 
-        #[cfg(feature = "timers")]
+        #[cfg(any(feature = "timers", feature = "child_process"))]
         context
             .run_event_loop()
             .map_err(|error| Report::new(JsDiagnostic::new(error, &name, source.clone())))?;
@@ -271,7 +271,7 @@ fn run_repl(context: &Context, quiet: bool) -> miette::Result<()> {
         }
 
         if !should_exit.load(Ordering::Relaxed) {
-            #[cfg(feature = "timers")]
+            #[cfg(any(feature = "timers", feature = "child_process"))]
             if let Err(error) = context.run_event_loop() {
                 eprintln!(
                     "{:?}",

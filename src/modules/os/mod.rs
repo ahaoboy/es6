@@ -16,7 +16,7 @@ pub(crate) fn module(realm: &mut Realm) -> JsValue {
         &os,
         "devNull",
         JsValue::string(if cfg!(windows) {
-            "\\\\.\\NUL"
+            "\\\\.\\nul"
         } else {
             "/dev/null"
         }),
@@ -109,9 +109,24 @@ pub(crate) fn module(realm: &mut Realm) -> JsValue {
                     .unwrap_or_default(),
             ),
         );
-        set(&user, "uid", JsValue::Int(0));
-        set(&user, "gid", JsValue::Int(0));
-        set(&user, "shell", JsValue::Null);
+        #[cfg(windows)]
+        {
+            set(&user, "uid", JsValue::Int(-1));
+            set(&user, "gid", JsValue::Int(-1));
+        }
+        #[cfg(not(windows))]
+        {
+            set(&user, "uid", JsValue::Int(0));
+            set(&user, "gid", JsValue::Int(0));
+        }
+        set(
+            &user,
+            "shell",
+            match std::env::var("SHELL") {
+                Ok(shell) if cfg!(not(windows)) => JsValue::string(shell),
+                _ => JsValue::Null,
+            },
+        );
         set(&user, "homedir", JsValue::string(home_dir(realm)?));
         Ok(JsValue::Object(user))
     });
@@ -120,11 +135,25 @@ pub(crate) fn module(realm: &mut Realm) -> JsValue {
         Ok(JsValue::Int(0))
     });
     set_method(realm, &os, "setPriority", 2, |realm, _, arguments| {
-        let _ = number_argument(realm, arguments, 0, 0.0)?;
-        Ok(JsValue::Undefined)
+        let priority = number_argument(realm, arguments, 1, 0.0)?;
+        #[cfg(windows)]
+        {
+            let _ = priority;
+            Err(realm.syntax_error("setPriority is not implemented."))
+        }
+        #[cfg(not(windows))]
+        {
+            if !(-20.0..=19.0).contains(&priority) {
+                return Err(realm.range_error(
+                    "The value of `priority` is out of range. It must be >= -20 && <= 19.",
+                ));
+            }
+            let _ = number_argument(realm, arguments, 0, 0.0)?;
+            Ok(JsValue::Undefined)
+        }
     });
     set_method(realm, &os, "networkInterfaces", 0, |realm, _, _| {
-        Ok(JsValue::Object(realm.object()))
+        Ok(network_interfaces(realm))
     });
     JsValue::Object(os)
 }
@@ -197,4 +226,96 @@ fn total_memory() -> u64 {
 
 fn free_memory() -> u64 {
     memory_info().1
+}
+
+fn network_interfaces(realm: &mut Realm) -> JsValue {
+    let result = realm.object();
+    let networks = sysinfo::Networks::new_with_refreshed_list();
+    for (name, data) in networks.iter() {
+        let mut entries = Vec::new();
+        for network in data.ip_networks() {
+            let address = network.addr.to_string();
+            let is_ipv4 = network.addr.is_ipv4();
+            let (internal, scope_id) = match &network.addr {
+                std::net::IpAddr::V4(ip) => (
+                    ip.is_broadcast()
+                        || ip.is_documentation()
+                        || ip.is_link_local()
+                        || ip.is_loopback()
+                        || ip.is_multicast()
+                        || ip.is_unspecified(),
+                    0u32,
+                ),
+                std::net::IpAddr::V6(ip) => (
+                    ip.is_loopback() || ip.is_multicast() || ip.is_unspecified(),
+                    0u32,
+                ),
+            };
+            let object = realm.object();
+            set(&object, "address", JsValue::string(address.clone()));
+            set(
+                &object,
+                "netmask",
+                JsValue::string(if is_ipv4 {
+                    prefix_to_netmask_v4(network.prefix)
+                } else {
+                    prefix_to_netmask_v6(network.prefix)
+                }),
+            );
+            set(
+                &object,
+                "family",
+                JsValue::string(if is_ipv4 { "IPv4" } else { "IPv6" }),
+            );
+            set(
+                &object,
+                "mac",
+                JsValue::string(data.mac_address().to_string()),
+            );
+            set(&object, "internal", JsValue::Bool(internal));
+            set(
+                &object,
+                "cidr",
+                JsValue::string(format!("{address}/{}", network.prefix)),
+            );
+            if !is_ipv4 {
+                set(&object, "scopeid", JsValue::number(scope_id as f64));
+            }
+            entries.push(JsValue::Object(object));
+        }
+        if !entries.is_empty() {
+            set(
+                &result,
+                name.as_str(),
+                JsValue::Object(realm.array(entries)),
+            );
+        }
+    }
+    JsValue::Object(result)
+}
+
+fn prefix_to_netmask_v4(prefix: u8) -> String {
+    if prefix > 32 {
+        return String::new();
+    }
+    let prefix = prefix as u32;
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    std::net::Ipv4Addr::from(mask).to_string()
+}
+
+fn prefix_to_netmask_v6(prefix: u8) -> String {
+    if prefix > 128 {
+        return String::new();
+    }
+    let prefix = prefix as u128;
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
+    };
+    std::net::Ipv6Addr::from(mask).to_string()
 }

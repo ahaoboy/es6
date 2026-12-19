@@ -406,6 +406,10 @@ pub(crate) fn create_class(
     let constructor_object = constructor
         .as_object()
         .ok_or_else(|| realm.type_error("Invalid constructor"))?;
+    constructor_object.to_ref().borrow_mut().define(
+        "\0llrt_class",
+        crate::object::Property::hidden(JsValue::Bool(true)),
+    );
     let prototype = constructor_object.get("prototype").as_object();
     if let Some(parent_object) = parent.as_object() {
         constructor_object.to_ref().borrow_mut().prototype = Some(parent_object.to_ref());

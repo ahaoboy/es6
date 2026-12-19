@@ -167,9 +167,9 @@ fn array_buffer_slice(
     let (_, bytes) = array_buffer_bytes(realm, this)?;
     let bytes = bytes.borrow();
     let length = bytes.len();
-    let start = normalize_index(arg_number(realm, arguments, 0).unwrap_or(0.0), length);
+    let start = normalize_index(arg_number_or(realm, arguments, 0, 0.0)?, length);
     let end = normalize_index(
-        arg_number(realm, arguments, 1).unwrap_or(length as f64),
+        arg_number_or(realm, arguments, 1, length as f64)?,
         length,
     );
     let end = end.max(start);
@@ -683,11 +683,11 @@ fn typed_set(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResu
 fn typed_subarray(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
     let target = typed_array_of(realm, this)?;
     let start = normalize_index(
-        arg_number(realm, arguments, 0).unwrap_or(0.0),
+        arg_number_or(realm, arguments, 0, 0.0)?,
         target.length,
     );
     let end = normalize_index(
-        arg_number(realm, arguments, 1).unwrap_or(target.length as f64),
+        arg_number_or(realm, arguments, 1, target.length as f64)?,
         target.length,
     );
     let end = end.max(start);
@@ -704,11 +704,11 @@ fn typed_subarray(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> J
 fn typed_slice(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
     let target = typed_array_of(realm, this)?;
     let start = normalize_index(
-        arg_number(realm, arguments, 0).unwrap_or(0.0),
+        arg_number_or(realm, arguments, 0, 0.0)?,
         target.length,
     );
     let end = normalize_index(
-        arg_number(realm, arguments, 1).unwrap_or(target.length as f64),
+        arg_number_or(realm, arguments, 1, target.length as f64)?,
         target.length,
     );
     let end = end.max(start);

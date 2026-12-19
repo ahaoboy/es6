@@ -7,6 +7,49 @@ use super::*;
 impl Compiler<'_> {
     /// QuickJS expression lowering from `js_parse_expr2` and the operator
     /// specific parsers (quickjs.c:28515).
+    pub(super) fn compile_expr_with_inferred_name(
+        &mut self,
+        expression: ExprId,
+        inferred_name: Option<&str>,
+    ) -> Result<(), ParseError> {
+        if let Some(name) = inferred_name {
+            match self.expr_kind(expression) {
+                ExprKind::Function(function)
+                    if self.function(function).name.is_none() =>
+                {
+                    self.span = self.expr_span(expression);
+                    let def = self.compile_child_function_with_inferred(
+                        function,
+                        false,
+                        false,
+                        false,
+                        Some(name),
+                    )?;
+                    let constant = self.add_constant(Constant::Function(def));
+                    self.emit(Op::Closure(constant));
+                    return Ok(());
+                }
+                ExprKind::Arrow(function)
+                    if self.function(function).name.is_none() =>
+                {
+                    self.span = self.expr_span(expression);
+                    let def = self.compile_child_function_with_inferred(
+                        function,
+                        false,
+                        false,
+                        false,
+                        Some(name),
+                    )?;
+                    let constant = self.add_constant(Constant::Function(def));
+                    self.emit(Op::Closure(constant));
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.compile_expr(expression)
+    }
+
     pub(super) fn compile_expr(&mut self, expression: ExprId) -> Result<(), ParseError> {
         self.span = self.expr_span(expression);
         match self.expr_kind(expression) {
@@ -455,7 +498,10 @@ impl Compiler<'_> {
             if static_keys {
                 for property in properties {
                     match self.object_property(*property) {
-                        ObjectProperty::KeyValue { value, .. } => self.compile_expr(value)?,
+                        ObjectProperty::KeyValue { key, value } => {
+                            let inferred = static_property_name(self.ast, key);
+                            self.compile_expr_with_inferred_name(value, inferred.as_deref())?;
+                        }
                         ObjectProperty::Shorthand(name) => {
                             let name = self.text(name);
                             self.emit_ident_load(name);
@@ -496,8 +542,14 @@ impl Compiler<'_> {
                 }
                 ObjectProperty::KeyValue { key, value } => {
                     self.emit(Op::Dup);
+                    let inferred = match key {
+                        PropertyName::Ident(id) | PropertyName::String(id) => {
+                            Some(self.text(id).to_string())
+                        }
+                        _ => None,
+                    };
                     self.compile_key_name(key)?;
-                    self.compile_expr(value)?;
+                    self.compile_expr_with_inferred_name(value, inferred.as_deref())?;
                     self.emit(Op::SetPropKeep);
                 }
                 ObjectProperty::Method {
@@ -506,8 +558,20 @@ impl Compiler<'_> {
                     kind,
                 } => {
                     self.emit(Op::Dup);
+                    let inferred = match key {
+                        PropertyName::Ident(id) | PropertyName::String(id) => {
+                            Some(self.text(id).to_string())
+                        }
+                        _ => None,
+                    };
                     self.compile_key_name(key)?;
-                    let def = self.compile_child_function(function, false, false, false)?;
+                    let def = self.compile_child_function_with_inferred(
+                        function,
+                        false,
+                        false,
+                        false,
+                        inferred.as_deref(),
+                    )?;
                     let constant = self.add_constant(Constant::Function(def));
                     self.emit(Op::Closure(constant));
                     match kind {

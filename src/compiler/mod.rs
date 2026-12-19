@@ -131,7 +131,7 @@ pub fn compile_module(program: &mut Program) -> Result<Rc<FunctionDef>, ParseErr
     };
     let mut compiler = Compiler::new(program, true, Vec::new(), "<module>".into());
     compiler.strict = true;
-    let def = compiler.compile_function(function, false, false, false)?;
+    let def = compiler.compile_function(function, false, false, false, None)?;
     Ok(def)
 }
 
@@ -146,7 +146,7 @@ pub fn compile_function_source(
         .unwrap_or_default()
         .to_owned();
     let mut compiler = Compiler::new(program, false, Vec::new(), name);
-    let def = compiler.compile_function(function, false, false, false)?;
+    let def = compiler.compile_function(function, false, false, false, None)?;
     Ok(def)
 }
 
@@ -574,8 +574,31 @@ impl<'a> Compiler<'a> {
         super_allowed: bool,
         is_declaration: bool,
     ) -> Result<Rc<FunctionDef>, ParseError> {
+        self.compile_child_function_with_inferred(
+            function,
+            is_constructor,
+            super_allowed,
+            is_declaration,
+            None,
+        )
+    }
+
+    pub(super) fn compile_child_function_with_inferred(
+        &mut self,
+        function: FunctionId,
+        is_constructor: bool,
+        super_allowed: bool,
+        is_declaration: bool,
+        inferred_name: Option<&str>,
+    ) -> Result<Rc<FunctionDef>, ParseError> {
         let function = self.function(function);
-        let def = self.compile_function(function, is_constructor, super_allowed, is_declaration)?;
+        let def = self.compile_function(
+            function,
+            is_constructor,
+            super_allowed,
+            is_declaration,
+            inferred_name,
+        )?;
         Ok(def)
     }
 
@@ -585,6 +608,7 @@ impl<'a> Compiler<'a> {
         is_constructor: bool,
         super_allowed: bool,
         is_declaration: bool,
+        inferred_name: Option<&str>,
     ) -> Result<Rc<FunctionDef>, ParseError> {
         let captured_frames = self.capture_frames();
         let mut child = Compiler::new(
@@ -703,7 +727,8 @@ impl<'a> Compiler<'a> {
         let name = function
             .name
             .map(|name| self.text(name))
-            .unwrap_or_else(|| "<anonymous>");
+            .or(inferred_name)
+            .unwrap_or("<anonymous>");
         let mut length = 0u32;
         for param in self.list(function.params) {
             match self.pattern(*param) {
