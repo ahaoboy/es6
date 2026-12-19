@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["cli", "modules"]
+default = ["cli", "modules", "serde"]
 modules = ["console", "fs", "os", "path", "timers"]
 serde = ["dep:serde"]
 # Optional CLDR/ICU4X-backed Intl support. Kept out of the default build

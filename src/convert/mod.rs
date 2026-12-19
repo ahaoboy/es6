@@ -7,8 +7,9 @@
 //!
 //! plus [`IteratorJs`] / [`FromIteratorJs`] for collecting Rust iterators into
 //! JavaScript arrays and objects. [`List`] adapts tuples to JavaScript arrays,
-//! and [`Coerced`] performs JavaScript-style coercion. Serde support is an
-//! optional `serde` feature and is not part of the default core.
+//! and [`Coerced`] performs JavaScript-style coercion. Serde support is
+//! enabled by default through the `serde` feature and can be disabled with
+//! `--no-default-features`.
 
 mod atom;
 mod coerce;

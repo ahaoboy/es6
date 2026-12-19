@@ -7,7 +7,7 @@
 //! cargo run --release --example bench
 //! ```
 
-use es6::{Ctx, FromJs, Object, Result, Value};
+use es6::Result;
 
 /// Input and repeat count for the benchmark; change these to test other runs.
 const FIB_N: u64 = 30;
@@ -60,7 +60,8 @@ export default {
 "#;
 
 /// Typed Rust view of the object returned by the benchmark module.
-#[derive(Debug)]
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BenchResult {
     n: u64,
     rounds: u64,
@@ -69,21 +70,6 @@ struct BenchResult {
     rust_total_ms: f64,
     rust_avg_ms: f64,
     speedup: f64,
-}
-
-impl<'js> FromJs<'js> for BenchResult {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let object = Object::from_js(ctx, value)?;
-        Ok(Self {
-            n: object.get("n")?,
-            rounds: object.get("rounds")?,
-            js_total_ms: object.get("jsTotalMs")?,
-            js_avg_ms: object.get("jsAvgMs")?,
-            rust_total_ms: object.get("rustTotalMs")?,
-            rust_avg_ms: object.get("rustAvgMs")?,
-            speedup: object.get("speedup")?,
-        })
-    }
 }
 
 fn fib_rust(n: u64) -> u64 {
@@ -122,7 +108,7 @@ fn bench() -> Result<()> {
         globals.set("FIB_N", FIB_N as f64)?;
         globals.set("ROUNDS", ROUNDS as f64)?;
         let exports = ctx.eval_module("bench", BENCH_SCRIPT)?;
-        let result: BenchResult = exports.get("default")?;
+        let result: BenchResult = exports.get_serde("default")?;
 
         println!("fib({}) benchmark ({} rounds)", result.n, result.rounds);
         println!(

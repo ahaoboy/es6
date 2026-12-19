@@ -108,9 +108,10 @@ Conversions mirror rquickjs's conversion layer:
 Implementations cover primitives, strings, `Option`, tuples, arrays/slices,
 vectors, lists, sets, maps (including hashbrown/indexmap), references,
 `Result`, `SystemTime`, smart pointers and interior-mutability wrappers.
-Custom structs implement `FromJs`/`IntoJs` directly; `examples/bench.rs`
-demonstrates registration of a typed Rust function and manual `FromJs`
-conversion of its result object.
+Custom structs implement `FromJs`/`IntoJs` directly, or derive
+`serde::Deserialize` and use `Object::get_serde`; `examples/bench.rs`
+demonstrates typed function registration and serde conversion of its result
+object.
 
 Rust callbacks are registered through `Function::new(ctx, callback)` or
 `Func::from(callback)`. Typed arguments use `FromJs` and return values use
@@ -127,9 +128,10 @@ let js_add: Function = ctx.eval("(a, b) => a + b")?;
 let result: i32 = js_add.call((2, 3))?;
 ```
 
-Schema-based serde conversion is an optional `serde` feature and is not part
-of the default core. Enable it with `--features serde` to use
-`Object::get_serde`, `Value::as_serde` and `es6::from_js_value`.
+Schema-based serde conversion is enabled by default through the `serde`
+feature, exposing `Object::get_serde`, `Value::as_serde` and
+`es6::from_js_value`. Build with `--no-default-features` to omit the serde
+feature.
 
 When embedding from a regular binary, `es6::run(f)` executes a closure on the
 recommended large native stack and removes the need to manually configure a
