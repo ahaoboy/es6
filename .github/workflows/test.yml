@@ -49,6 +49,7 @@ jobs:
             https://github.com/quickjs-ng/quickjs
             https://github.com/ahaoboy/mujs-react/releases/download/nightly/babel.zip -d ./
             https://github.com/ahaoboy/js-engine-benchmark/releases/download/nightly/run.js -d ./
+            https://github.com/sharkdp/hyperfine
 
       - name: bench
         run: |
@@ -58,6 +59,4 @@ jobs:
 
       - name: react
         run: |
-          mujs index.js
-          qjs index.js
-          es6 index.js
+          hyperfine "mujs index.js" "qjs index.js" "es6 index.js"
