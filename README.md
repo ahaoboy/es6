@@ -235,8 +235,13 @@ Additional hot-path work:
   removed.
 - Superinstructions for the dominant patterns: fused comparison/branch and
   loop heads (`ForNext*`), fused `local.prop` reads and writes, fused
-  `local.method(args)` / `this.method(args)` calls, fused parameter binding,
-  and declared-function calls skip the per-call self-name binding.
+  `local += object.prop`, fused `local.method(args)` / `this.method(args)`
+  calls, fused parameter binding, and declared-function calls skip the
+  per-call self-name binding.
+- Integral literals use a direct `PushInt` opcode, environment depth-zero
+  reads avoid the parent walk, and call frames clone the callee only when the
+  body actually reads `callee`/`super`, keeping the hot opcode payload within
+  the 16-byte dispatch budget.
 - `for (let ...)` and `for (const ... of ...)` bindings are only materialized
   per iteration when a nested function can observe them, so the common loop
   compiles to the same fused shape as a `var` loop.

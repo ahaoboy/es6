@@ -48,6 +48,7 @@ pub(crate) fn execute_op(
             let value = constant_value(realm, &frame.definition, index, frame.env.as_ref())?;
             frame.stack.push(value);
         }
+        Op::PushInt(value) => frame.stack.push(JsValue::Int(value)),
         Op::Pop => {
             pop(&mut frame.stack)?;
         }
@@ -92,28 +93,45 @@ pub(crate) fn execute_op(
             key,
             cache,
         } => {
-            let value = match frame.get_var_ref(depth, slot) {
-                Some(object) => match frame.definition.prop_caches.get(cache as usize) {
+            // Captured bindings (the common top-level `const` case) live in
+            // the environment; check the tag once instead of probing the flat
+            // frame first and then falling back to `get_var`.
+            let value = if slot & crate::bytecode::ENV_SLOT != 0 {
+                let object = frame.get_var(depth, slot);
+                match frame.definition.prop_caches.get(cache as usize) {
                     Some(prop_cache) => super::property::cached_get_const(
                         realm,
-                        object,
+                        &object,
                         &frame.definition,
                         key,
                         prop_cache,
                     )?,
-                    None => get_value_property(realm, object, &PropKey::from(""))?,
-                },
-                None => {
-                    let object = frame.get_var(depth, slot);
-                    match frame.definition.prop_caches.get(cache as usize) {
+                    None => get_value_property(realm, &object, &PropKey::from(""))?,
+                }
+            } else {
+                match frame.get_var_ref(depth, slot) {
+                    Some(object) => match frame.definition.prop_caches.get(cache as usize) {
                         Some(prop_cache) => super::property::cached_get_const(
                             realm,
-                            &object,
+                            object,
                             &frame.definition,
                             key,
                             prop_cache,
                         )?,
-                        None => get_value_property(realm, &object, &PropKey::from(""))?,
+                        None => get_value_property(realm, object, &PropKey::from(""))?,
+                    },
+                    None => {
+                        let object = frame.get_var(depth, slot);
+                        match frame.definition.prop_caches.get(cache as usize) {
+                            Some(prop_cache) => super::property::cached_get_const(
+                                realm,
+                                &object,
+                                &frame.definition,
+                                key,
+                                prop_cache,
+                            )?,
+                            None => get_value_property(realm, &object, &PropKey::from(""))?,
+                        }
                     }
                 }
             };
@@ -832,6 +850,46 @@ pub(crate) fn execute_op(
                 None => super::add_values(realm, left, right)?,
             };
             frame.stack.push(result);
+        }
+        Op::AddVarPropConstKeep {
+            dst_depth,
+            dst_slot,
+            object_depth,
+            object_slot,
+            key,
+            cache,
+        } => {
+            add_var_prop_const(
+                realm,
+                frame,
+                dst_depth as u16,
+                dst_slot,
+                object_depth as u16,
+                object_slot,
+                key,
+                cache as u32,
+                true,
+            )?;
+        }
+        Op::AddVarPropConstDiscard {
+            dst_depth,
+            dst_slot,
+            object_depth,
+            object_slot,
+            key,
+            cache,
+        } => {
+            add_var_prop_const(
+                realm,
+                frame,
+                dst_depth as u16,
+                dst_slot,
+                object_depth as u16,
+                object_slot,
+                key,
+                cache as u32,
+                false,
+            )?;
         }
         Op::BinaryVars {
             op,
@@ -1637,6 +1695,20 @@ fn set_var_prop_const(
     cache: u32,
     value: &JsValue,
 ) -> JsResult<()> {
+    if slot & crate::bytecode::ENV_SLOT != 0 {
+        let object = frame.get_var(depth, slot);
+        return match frame.definition.prop_caches.get(cache as usize) {
+            Some(prop_cache) => super::property::cached_set_const(
+                realm,
+                &object,
+                &frame.definition,
+                key,
+                value,
+                prop_cache,
+            ),
+            None => set_value_property(realm, &object, &PropKey::from(""), value.clone(), true),
+        };
+    }
     if let Some(object) = frame.get_var_ref(depth, slot) {
         match frame.definition.prop_caches.get(cache as usize) {
             Some(prop_cache) => super::property::cached_set_const(
@@ -1663,6 +1735,38 @@ fn set_var_prop_const(
             None => set_value_property(realm, &object, &PropKey::from(""), value.clone(), true),
         }
     }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn add_var_prop_const(
+    realm: &mut Realm,
+    frame: &mut Frame,
+    dst_depth: u16,
+    dst_slot: u16,
+    object_depth: u16,
+    object_slot: u16,
+    key: u32,
+    cache: u32,
+    keep: bool,
+) -> JsResult<()> {
+    let left = frame.get_var(dst_depth, dst_slot);
+    let object = frame.get_var(object_depth, object_slot);
+    let right = match frame.definition.prop_caches.get(cache as usize) {
+        Some(prop_cache) => {
+            super::property::cached_get_const(realm, &object, &frame.definition, key, prop_cache)?
+        }
+        None => get_value_property(realm, &object, &PropKey::from(""))?,
+    };
+    let value = match add_ints(&left, &right) {
+        Some(value) => value,
+        None => super::add_values(realm, left, right)?,
+    };
+    frame.set_var(dst_depth, dst_slot, value.clone());
+    if keep {
+        frame.stack.push(value);
+    }
+    Ok(())
 }
 
 #[inline(never)]

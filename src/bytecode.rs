@@ -82,6 +82,10 @@ pub struct FunctionDef {
     /// Cached `name` property atom shared by every closure created from this
     /// bytecode.
     pub name_atom: JsString,
+    /// Whether the body reads `frame.callee` (named function expression,
+    /// `super()` or `super.member`). Most functions never do, so the call path
+    /// can skip cloning the callee value into the frame.
+    pub uses_callee: bool,
 }
 
 impl FunctionDef {
@@ -111,6 +115,7 @@ impl FunctionDef {
                 simple_params: 0,
                 source: String::new(),
                 name_atom: JsString::from(""),
+                uses_callee: false,
             });
         }
         EMPTY.with(|empty| empty.clone())
@@ -160,6 +165,8 @@ pub enum Op {
     /// (quickjs.c:37379).
     Callee,
     PushConst(u32),
+    /// Push an integral literal directly, avoiding a constant-pool lookup.
+    PushInt(i32),
     Pop,
     Dup,
     Dup2,
@@ -566,6 +573,24 @@ pub enum Op {
         depth: u16,
         slot: u16,
         value: u32,
+    },
+    /// `local += object.prop` in one dispatch. Depths fit a byte so the
+    /// payload stays within the 16-byte opcode budget.
+    AddVarPropConstKeep {
+        dst_depth: u8,
+        dst_slot: u16,
+        object_depth: u8,
+        object_slot: u16,
+        key: u32,
+        cache: u16,
+    },
+    AddVarPropConstDiscard {
+        dst_depth: u8,
+        dst_slot: u16,
+        object_depth: u8,
+        object_slot: u16,
+        key: u32,
+        cache: u16,
     },
     IncVar {
         depth: u16,

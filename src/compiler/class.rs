@@ -68,6 +68,7 @@ impl Compiler<'_> {
             }
             code.push(Op::Undefined);
             code.push(Op::Return);
+            let uses_callee = code.iter().any(|op| matches!(op, Op::SuperCall(_)));
             constructor = Some(Rc::new(FunctionDef {
                 name: Rc::from(name.as_str()),
                 positions: vec![class.span.start as u32; code.len()],
@@ -86,6 +87,7 @@ impl Compiler<'_> {
                 simple_params: 0,
                 source: self.source_name.clone(),
                 name_atom: crate::string::JsString::from(name.as_str()),
+                uses_callee,
             }));
         }
         let instance_init = self.compile_field_initializer(&instance_fields)?;

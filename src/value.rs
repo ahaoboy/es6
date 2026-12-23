@@ -72,22 +72,32 @@ impl Env {
     #[inline(always)]
     pub fn get(&self, depth: usize, slot: usize) -> JsValue {
         let mut env = self;
-        for _ in 0..depth {
-            match &env.parent {
-                Some(parent) => env = parent,
-                None => return JsValue::Undefined,
+        if depth != 0 {
+            for _ in 0..depth {
+                match &env.parent {
+                    Some(parent) => env = parent,
+                    None => return JsValue::Undefined,
+                }
             }
         }
-        env.slots().get(slot).cloned().unwrap_or(JsValue::Undefined)
+        if slot < env.len() {
+            // SAFETY: the environment's inline slot storage has `len` slots,
+            // and `slot` was checked against it above.
+            unsafe { (*env.first.get().add(slot)).clone() }
+        } else {
+            JsValue::Undefined
+        }
     }
 
     #[inline(always)]
     pub fn set(&self, depth: usize, slot: usize, value: JsValue) {
         let mut env = self;
-        for _ in 0..depth {
-            match &env.parent {
-                Some(parent) => env = parent,
-                None => return,
+        if depth != 0 {
+            for _ in 0..depth {
+                match &env.parent {
+                    Some(parent) => env = parent,
+                    None => return,
+                }
             }
         }
         env.set_slot(slot, value);

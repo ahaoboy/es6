@@ -421,8 +421,15 @@ impl Compiler<'_> {
             Literal::Bool(true) => self.emit(Op::True),
             Literal::Bool(false) => self.emit(Op::False),
             Literal::Number(value) => {
-                let index = self.number_constant(value);
-                self.emit(Op::PushConst(index));
+                if value.fract() == 0.0
+                    && value >= i32::MIN as f64
+                    && value <= i32::MAX as f64
+                {
+                    self.emit(Op::PushInt(value as i32));
+                } else {
+                    let index = self.number_constant(value);
+                    self.emit(Op::PushConst(index));
+                }
             }
             Literal::BigInt(value) => {
                 let text = self.text(value);
@@ -1462,6 +1469,31 @@ impl Compiler<'_> {
                     });
                     return Ok(());
                 }
+                if op == AssignOp::Add
+                    && let Some(dst) = reference
+                    && let ExprKind::Member {
+                        object,
+                        property: MemberProperty::Ident(property),
+                        optional: false,
+                    } = value_kind
+                    && let ExprKind::Ident(object_name) = self.expr_kind(object)
+                    && let Some(object_ref) = self.resolve(self.text(object_name))
+                    && dst.depth <= u8::MAX as u16
+                    && object_ref.depth <= u8::MAX as u16
+                    && self.prop_caches.len() <= u16::MAX as usize
+                {
+                    let key = self.string_constant(self.text(property));
+                    let cache = self.add_prop_cache() as u16;
+                    self.emit(Op::AddVarPropConstKeep {
+                        dst_depth: dst.depth as u8,
+                        dst_slot: dst.slot,
+                        object_depth: object_ref.depth as u8,
+                        object_slot: object_ref.slot,
+                        key,
+                        cache,
+                    });
+                    return Ok(());
+                }
                 if let Some(kind) = assign_binary_kind(op)
                     && let Some(dst) = reference
                 {
@@ -1835,6 +1867,32 @@ impl Compiler<'_> {
                 let Some(dst) = self.resolve(self.text(dst)) else {
                     return Ok(false);
                 };
+                let value_kind = self.expr_kind(value);
+                // `local += object.prop` fuses the old-value load, property
+                // read, addition and store into one dispatch.
+                if let ExprKind::Member {
+                    object,
+                    property: MemberProperty::Ident(property),
+                    optional: false,
+                } = value_kind
+                    && let ExprKind::Ident(object_name) = self.expr_kind(object)
+                    && let Some(object_ref) = self.resolve(self.text(object_name))
+                    && dst.depth <= u8::MAX as u16
+                    && object_ref.depth <= u8::MAX as u16
+                    && self.prop_caches.len() <= u16::MAX as usize
+                {
+                    let key = self.string_constant(self.text(property));
+                    let cache = self.add_prop_cache() as u16;
+                    self.emit(Op::AddVarPropConstDiscard {
+                        dst_depth: dst.depth as u8,
+                        dst_slot: dst.slot,
+                        object_depth: object_ref.depth as u8,
+                        object_slot: object_ref.slot,
+                        key,
+                        cache,
+                    });
+                    return Ok(true);
+                }
                 // General `dst += expr;`: read the old value before the RHS,
                 // then combine and store without materializing the result.
                 self.emit_get(dst.depth, dst.slot);

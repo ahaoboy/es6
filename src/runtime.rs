@@ -1364,3 +1364,60 @@ impl Default for Context {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Context, Runtime};
+
+    #[test]
+    fn compound_property_add_preserves_evaluation_order() {
+        let runtime = Runtime::new().expect("runtime");
+        let context: Context = runtime.context();
+        // `sum` is read before the getter runs, the getter's assignment to
+        // `sum` is overwritten by the compound store, and the expression value
+        // is the stored sum.
+        let result: i32 = context
+            .eval_value(
+                r#"
+                (() => {
+                  let sum = 5;
+                  let calls = 0;
+                  const object = {
+                    get x() {
+                      sum = 100;
+                      calls++;
+                      return 7;
+                    },
+                  };
+                  const value = (sum += object.x);
+                  return sum * 1000 + value * 100 + calls;
+                })()
+                "#,
+            )
+            .expect("evaluate");
+        assert_eq!(result, 13201);
+    }
+
+    #[test]
+    fn named_function_expression_and_super_keep_their_callee() {
+        let runtime = Runtime::new().expect("runtime");
+        let context: Context = runtime.context();
+        let result: i32 = context
+            .eval_value(
+                r#"
+                const named = function fact(n) {
+                  return n <= 1 ? 1 : n * fact(n - 1);
+                };
+                class Base {
+                  value() { return 20; }
+                }
+                class Child extends Base {
+                  value() { return super.value() + 22; }
+                }
+                named(5) + new Child().value()
+                "#,
+            )
+            .expect("evaluate");
+        assert_eq!(result, 162);
+    }
+}

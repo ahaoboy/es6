@@ -143,13 +143,14 @@ pub(crate) fn call_value_owned(
     };
     let completion = definition.is_async.then(|| realm.promise());
     realm.call_depth += 1;
+    let callee = definition.uses_callee.then_some(callee);
     let result = super::run_frame(
         realm,
         definition,
         env,
         this,
         global_this,
-        Some(callee),
+        callee,
         arguments,
         completion.clone(),
     );

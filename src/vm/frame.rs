@@ -133,16 +133,16 @@ impl Frame {
         // QuickJS' contiguous argument buffer (quickjs.c,18132). Fill each
         // slot once instead of initializing to `undefined` and overwriting.
         let simple = (self.definition.simple_params as usize).min(size);
-        for index in 0..size {
-            let value = if index < simple {
-                self.arguments
-                    .get(index)
-                    .cloned()
-                    .unwrap_or(JsValue::Undefined)
-            } else {
-                JsValue::Undefined
-            };
+        for index in 0..simple {
+            let value = self
+                .arguments
+                .get(index)
+                .cloned()
+                .unwrap_or(JsValue::Undefined);
             self.locals.push(value);
+        }
+        for _ in simple..size {
+            self.locals.push(JsValue::Undefined);
         }
         if self.definition.is_class_fields {
             for slot in 0..size {

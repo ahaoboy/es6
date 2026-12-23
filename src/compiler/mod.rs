@@ -242,6 +242,16 @@ impl<'a> Compiler<'a> {
         // reference depths stay consistent with the runtime frame layout.
         let own_env = self.own_env;
         let use_env = self.used_captured || own_env || self.needs_chain;
+        let uses_callee = self.code.iter().any(|op| {
+            matches!(
+                op,
+                Op::Callee
+                    | Op::SuperGetProp
+                    | Op::CallSuperMethod(_)
+                    | Op::CallSuperMethodSpread
+                    | Op::SuperCall(_)
+            )
+        });
 
         FunctionDef {
             name: Rc::from(name),
@@ -265,6 +275,7 @@ impl<'a> Compiler<'a> {
             simple_params: self.simple_params,
             source: self.source_name,
             name_atom: crate::string::JsString::from(name),
+            uses_callee,
         }
     }
 
