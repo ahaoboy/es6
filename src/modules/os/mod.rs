@@ -61,7 +61,9 @@ pub(crate) fn module(realm: &mut Realm) -> JsValue {
         Ok(JsValue::number(count as f64))
     });
     set_method(realm, &os, "uptime", 0, |_, _, _| {
-        Ok(JsValue::number(sysinfo::System::uptime() as f64))
+        Ok(JsValue::number(
+            sysinfo::System::uptime().unwrap_or_default() as f64,
+        ))
     });
     set_method(realm, &os, "freemem", 0, |_, _, _| {
         Ok(JsValue::number(free_memory() as f64))
@@ -73,7 +75,7 @@ pub(crate) fn module(realm: &mut Realm) -> JsValue {
         Ok(JsValue::string(sysinfo::System::cpu_arch()))
     });
     set_method(realm, &os, "loadavg", 0, |realm, _, _| {
-        let load = sysinfo::System::load_average();
+        let load = sysinfo::System::load_average().unwrap_or_default();
         let values = vec![
             JsValue::number(load.one),
             JsValue::number(load.five),
@@ -82,7 +84,8 @@ pub(crate) fn module(realm: &mut Realm) -> JsValue {
         Ok(JsValue::Object(realm.array(values)))
     });
     set_method(realm, &os, "cpus", 0, |realm, _, _| {
-        let mut system = sysinfo::System::new();
+        let mut system = sysinfo::System::new()
+            .map_err(|_| realm.type_error("failed to initialize system information"))?;
         system.refresh_cpu_all();
         let mut cpus = Vec::with_capacity(system.cpus().len());
         for cpu in system.cpus() {
@@ -196,7 +199,7 @@ fn release() -> String {
 
 fn version() -> String {
     sysinfo::System::long_os_version()
-        .or_else(sysinfo::System::os_version)
+        .or_else(|_| sysinfo::System::os_version())
         .unwrap_or_default()
 }
 
@@ -215,7 +218,9 @@ fn home_dir(realm: &Realm) -> JsResult<String> {
 }
 
 fn memory_info() -> (u64, u64) {
-    let mut system = sysinfo::System::new();
+    let Ok(mut system) = sysinfo::System::new() else {
+        return (0, 0);
+    };
     system.refresh_memory();
     (system.total_memory(), system.free_memory())
 }
@@ -230,8 +235,11 @@ fn free_memory() -> u64 {
 
 fn network_interfaces(realm: &mut Realm) -> JsValue {
     let result = realm.object();
-    let networks = sysinfo::Networks::new_with_refreshed_list();
-    for (name, data) in networks.iter() {
+    let Ok(networks) = sysinfo::Networks::new_with_refreshed_list() else {
+        return JsValue::Object(result);
+    };
+    for (name, data) in &networks {
+        let name = name.to_string_lossy();
         let mut entries = Vec::new();
         for network in data.ip_networks() {
             let address = network.addr.to_string();
@@ -286,7 +294,7 @@ fn network_interfaces(realm: &mut Realm) -> JsValue {
         if !entries.is_empty() {
             set(
                 &result,
-                name.as_str(),
+                name.as_ref(),
                 JsValue::Object(realm.array(entries)),
             );
         }
