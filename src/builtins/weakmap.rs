@@ -23,8 +23,8 @@ pub fn install(realm: &mut Realm) {
     let set_constructor = install_constructor(realm, "WeakSet", 0, weak_set, &set_prototype);
     let _ = set_constructor;
     define_method(realm, &set_prototype, "add", 1, set_add);
-    define_method(realm, &set_prototype, "has", 1, set_has);
-    define_method(realm, &set_prototype, "delete", 1, set_delete);
+    define_method(realm, &set_prototype, "has", 1, has);
+    define_method(realm, &set_prototype, "delete", 1, delete);
 }
 
 fn weak_map(realm: &mut Realm, _this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
@@ -176,12 +176,4 @@ fn set_add(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult
         }
         _ => Err(realm.type_error("WeakSet method called on incompatible receiver")),
     }
-}
-
-fn set_has(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
-    has(realm, this, arguments)
-}
-
-fn set_delete(realm: &mut Realm, this: &JsValue, arguments: &[JsValue]) -> JsResult<JsValue> {
-    delete(realm, this, arguments)
 }

@@ -44,7 +44,7 @@ pub use crate::coerce::{
 /// they are allocated per call. The QuickJS equivalent lives in the
 /// `JS_CallInternal` alloca (quickjs.c:18051).
 pub(crate) type ValueStack = Vec<JsValue>;
-pub(crate) type ArgumentStack = SmallVec<[JsValue; 4]>;
+pub(crate) type ArgumentStack = SmallVec<JsValue, 4>;
 
 /// A queued job. QuickJS stores the same entries in `JSContext.job_list` and
 /// dispatches them in `JS_ExecutePendingJob` (quickjs.c:2525).

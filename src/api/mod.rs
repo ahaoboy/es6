@@ -3,6 +3,15 @@
 //! Internally the engine uses `JsValue` and `Object` directly. The handles in
 //! this module add the lifetime relationship between a context and the values
 //! created from it, so callers cannot keep a handle after its context is gone.
+//!
+//! Type-specific handles live in submodules (`bigint`, `buffer`, `proxy`,
+//! `symbol`) and are re-exported from the crate root; this module holds the
+//! shared `Ctx` / `Value` / `Object` / `Array` / `Function` primitives.
+
+pub mod bigint;
+pub mod buffer;
+pub mod proxy;
+pub mod symbol;
 
 use std::marker::PhantomData;
 

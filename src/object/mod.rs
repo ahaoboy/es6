@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::gc::{Gc, GcRefCell};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
@@ -635,7 +635,7 @@ fn drop_accessor(ptr: *mut Accessor) {
 /// Small property storage: object literals and function objects almost
 /// always have a handful of properties, so keeping them inline avoids a
 /// separate heap allocation per object.
-pub type PropertyList = SmallVec<[Property; 3]>;
+pub type PropertyList = SmallVec<Property, 3>;
 
 pub struct ObjectData {
     pub shape: Rc<Shape>,
@@ -766,7 +766,7 @@ impl ObjectData {
             true,
         );
         Self {
-            props: smallvec![length, name],
+            props: SmallVec::from([length, name]),
             weak_refs: WeakRefList::default(),
             prototype,
             kind: ObjectKind::Function(function),
